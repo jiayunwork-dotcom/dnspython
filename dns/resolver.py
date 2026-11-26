@@ -18,13 +18,25 @@
 """DNS stub resolver."""
 
 import contextlib
+import math
 import random
 import socket
 import sys
 import threading
 import time
 import warnings
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 from urllib.parse import urlparse
 
 import dns._ddr
@@ -38,6 +50,7 @@ import dns.message
 import dns.name
 import dns.rdata
 import dns.nameserver
+import dns.proofcache
 import dns.query
 import dns.rcode
 import dns.rdataclass
@@ -48,6 +61,12 @@ import dns.tsig
 
 if sys.platform == "win32":  # pragma: no cover
     import dns.win32util
+
+# Convenience aliases for callers who primarily import dns.resolver.
+NegativeProofCache = dns.proofcache.NegativeProofCache
+ProofCache = dns.proofcache.ProofCache
+NegativeCache = dns.proofcache.NegativeCache
+NSECProofCache = dns.proofcache.NSECProofCache
 
 
 class NXDOMAIN(dns.exception.DNSException):
@@ -267,6 +286,8 @@ class Answer:
         response: dns.message.QueryMessage,
         nameserver: Optional[str] = None,
         port: Optional[int] = None,
+        proof_expiration: Optional[float] = None,
+        proof_clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self.qname = qname
         self.rdtype = rdtype
@@ -274,12 +295,37 @@ class Answer:
         self.response = response
         self.nameserver = nameserver
         self.port = port
+        self.proof_expiration = proof_expiration
+        self.proof_clock = proof_clock
         self.chaining_result = response.resolve_chaining()
         # Copy some attributes out of chaining_result for backwards
         # compatibility and convenience.
         self.canonical_name = self.chaining_result.canonical_name
         self.rrset = self.chaining_result.answer
-        self.expiration = time.time() + self.chaining_result.minimum_ttl
+        now = proof_clock() if proof_clock is not None else time.time()
+        if proof_expiration is not None:
+            proof_ttl = max(0, int(math.floor(proof_expiration - now)))
+            self.chaining_result.minimum_ttl = min(
+                self.chaining_result.minimum_ttl, proof_ttl
+            )
+        self.expiration = now + self.chaining_result.minimum_ttl
+
+    def is_expired(self, now: Optional[float] = None) -> bool:
+        """Return whether the answer's cache lifetime has ended.
+
+        Proof-bound answers use the proof cache's (possibly controlled) clock,
+        so placing them in a normal answer cache cannot extend their verified
+        lifetime.
+        """
+
+        if self.proof_clock is not None:
+            proof_now = self.proof_clock()
+            if self.proof_expiration is not None and proof_now >= self.proof_expiration:
+                return True
+            return proof_now >= self.expiration
+        if now is None:
+            now = time.time()
+        return self.expiration <= now
 
     def __getattr__(self, attr):  # pragma: no cover
         if attr == "name":
@@ -414,6 +460,13 @@ class CacheBase:
 CacheKey = Tuple[dns.name.Name, dns.rdatatype.RdataType, dns.rdataclass.RdataClass]
 
 
+def _answer_has_expired(value: Any, now: float) -> bool:
+    is_expired = getattr(value, "is_expired", None)
+    if callable(is_expired):
+        return bool(is_expired(now))
+    return value.expiration <= now
+
+
 class Cache(CacheBase):
     """Simple thread-safe DNS answer cache."""
 
@@ -434,7 +487,7 @@ class Cache(CacheBase):
         if self.next_cleaning <= now:
             keys_to_delete = []
             for k, v in self.data.items():
-                if v.expiration <= now:
+                if _answer_has_expired(v, now):
                     keys_to_delete.append(k)
             for k in keys_to_delete:
                 del self.data[k]
@@ -455,7 +508,7 @@ class Cache(CacheBase):
         with self.lock:
             self._maybe_clean()
             v = self.data.get(key)
-            if v is None or v.expiration <= time.time():
+            if v is None or _answer_has_expired(v, time.time()):
                 self.statistics.misses += 1
                 return None
             self.statistics.hits += 1
@@ -560,7 +613,7 @@ class LRUCache(CacheBase):
             # Unlink because we're either going to move the node to the front
             # of the LRU list or we're going to free it.
             node.unlink()
-            if node.value.expiration <= time.time():
+            if _answer_has_expired(node.value, time.time()):
                 del self.data[node.key]
                 self.statistics.misses += 1
                 return None
@@ -573,7 +626,7 @@ class LRUCache(CacheBase):
         """Return the number of cache hits associated with the specified key."""
         with self.lock:
             node = self.data.get(key)
-            if node is None or node.value.expiration <= time.time():
+            if node is None or _answer_has_expired(node.value, time.time()):
                 return 0
             else:
                 return node.hits
@@ -708,6 +761,33 @@ class _Resolution:
                     self.nxdomain_responses[self.qname] = answer.response
                     continue
 
+            # Cryptographically verified NSEC proofs can answer names that
+            # have never themselves been queried.  Fail closed into the normal
+            # upstream resolution path if proof is absent/expired/insufficient.
+            if self.resolver.proof_cache is not None:
+                try:
+                    proof_answer = self.resolver.proof_cache.answer(
+                        self.qname, self.rdtype, self.rdclass
+                    )
+                except Exception:
+                    proof_answer = None
+                if proof_answer is not None:
+                    if proof_answer.response.rcode() == dns.rcode.NXDOMAIN:
+                        self.nxdomain_responses[self.qname] = proof_answer.response
+                        if self.resolver.cache:
+                            self.resolver.cache.put(
+                                (self.qname, dns.rdatatype.ANY, self.rdclass),
+                                proof_answer,
+                            )
+                        continue
+                    if self.resolver.cache:
+                        self.resolver.cache.put(
+                            (self.qname, self.rdtype, self.rdclass), proof_answer
+                        )
+                    if proof_answer.rrset is None and self.raise_on_no_answer:
+                        raise NoAnswer(response=proof_answer.response)
+                    return (None, proof_answer)
+
             # Build the request
             request = dns.message.make_query(self.qname, self.rdtype, self.rdclass)
             if self.resolver.keyname is not None:
@@ -807,6 +887,9 @@ class _Resolution:
         # We got an answer!
         assert response is not None
         assert isinstance(response, dns.message.QueryMessage)
+        response, proof_expiration, proof_clock = self.resolver._bind_proof_response(
+            response
+        )
         rcode = response.rcode()
         if rcode == dns.rcode.NOERROR:
             try:
@@ -817,6 +900,8 @@ class _Resolution:
                     response,
                     self.nameserver.answer_nameserver(),
                     self.nameserver.answer_port(),
+                    proof_expiration=proof_expiration,
+                    proof_clock=proof_clock,
                 )
             except Exception as e:
                 self.errors.append(
@@ -841,7 +926,12 @@ class _Resolution:
             # if we aren't going to cache it.
             try:
                 answer = Answer(
-                    self.qname, dns.rdatatype.ANY, dns.rdataclass.IN, response
+                    self.qname,
+                    dns.rdatatype.ANY,
+                    dns.rdataclass.IN,
+                    response,
+                    proof_expiration=proof_expiration,
+                    proof_clock=proof_clock,
                 )
             except Exception as e:
                 self.errors.append(
@@ -917,6 +1007,7 @@ class BaseResolver:
     ednsoptions: Optional[List[dns.edns.Option]]
     payload: int
     cache: Any
+    proof_cache: Optional["dns.proofcache.NegativeProofCache"]
     flags: Optional[int]
     retry_servfail: bool
     rotate: bool
@@ -924,7 +1015,12 @@ class BaseResolver:
     _nameservers: Sequence[Union[str, dns.nameserver.Nameserver]]
 
     def __init__(
-        self, filename: str = "/etc/resolv.conf", configure: bool = True
+        self,
+        filename: str = "/etc/resolv.conf",
+        configure: bool = True,
+        proof_cache: Optional["dns.proofcache.NegativeProofCache"] = None,
+        negative_proof_cache: Optional["dns.proofcache.NegativeProofCache"] = None,
+        **kwargs: Any,
     ) -> None:
         """*filename*, a ``str`` or file object, specifying a file
         in standard /etc/resolv.conf format.  This parameter is meaningful
@@ -935,9 +1031,26 @@ class BaseResolver:
         system the resolver is running on.  (I.e. by reading a
         /etc/resolv.conf file on POSIX systems and from the registry
         on Windows systems.)
+
+        *proof_cache*, an optional configured
+        :class:`dns.proofcache.NegativeProofCache`.
         """
 
         self.reset()
+        proof_cache = proof_cache if proof_cache is not None else negative_proof_cache
+        if proof_cache is None:
+            proof_cache = kwargs.get("negative_cache")
+        enabled_by_option = kwargs.get("enable_proof_cache") or kwargs.get(
+            "enable_negative_proof_cache"
+        )
+        if proof_cache is True or (proof_cache is None and enabled_by_option):
+            trusted_keys = kwargs.get("trusted_keys") or kwargs.get("trusted_dnskeys")
+            proof_cache = dns.proofcache.NegativeProofCache(
+                trusted_keys,
+                clock=kwargs.get("clock") or kwargs.get("time_func"),
+            )
+        if proof_cache is not None and proof_cache is not False:
+            self.proof_cache = proof_cache
         if configure:
             if sys.platform == "win32":  # pragma: no cover
                 self.read_registry()
@@ -965,10 +1078,79 @@ class BaseResolver:
         self.ednsoptions = None
         self.payload = 0
         self.cache = None
+        self.proof_cache = None
         self.flags = None
         self.retry_servfail = False
         self.rotate = False
         self.ndots = None
+
+    def _bind_proof_response(
+        self, response: dns.message.Message
+    ) -> Tuple[dns.message.Message, Optional[float], Optional[Callable[[], float]]]:
+        """Import verified proofs and cap a received response's TTLs.
+
+        Validation/import errors are deliberately non-fatal here: an enabled
+        proof cache must not change ordinary resolution behavior except by
+        supplying verified cache hits.  Bad proofs simply are not trusted.
+        """
+
+        proof_cache = self.proof_cache
+        if proof_cache is None:
+            return response, None, None
+        try:
+            report = proof_cache.import_response(response)
+            if report.expires_at is not None:
+                capped = proof_cache.cap_message_ttls(response, report.expires_at)
+                return capped, report.expires_at, proof_cache.clock
+        except Exception:
+            pass
+        return response, None, None
+
+    def enable_negative_proof_cache(
+        self,
+        trusted_keys: Optional[Mapping[Any, Any]] = None,
+        clock: Optional[Callable[[], float]] = None,
+        **kwargs: Any,
+    ) -> "dns.proofcache.NegativeProofCache":
+        """Create and attach a :class:`dns.proofcache.NegativeProofCache`."""
+
+        self.proof_cache = dns.proofcache.NegativeProofCache(
+            trusted_keys, clock=clock, **kwargs
+        )
+        return self.proof_cache
+
+    enable_proof_cache = enable_negative_proof_cache
+    enable_negative_cache = enable_negative_proof_cache
+    enable_nsec_cache = enable_negative_proof_cache
+    enable_negative_caching = enable_negative_proof_cache
+
+    @property
+    def negative_proof_cache(
+        self,
+    ) -> Optional["dns.proofcache.NegativeProofCache"]:
+        """Alias for :attr:`proof_cache`."""
+
+        return self.proof_cache
+
+    @negative_proof_cache.setter
+    def negative_proof_cache(
+        self, value: Optional["dns.proofcache.NegativeProofCache"]
+    ) -> None:
+        self.proof_cache = value
+
+    @property
+    def negative_cache(
+        self,
+    ) -> Optional["dns.proofcache.NegativeProofCache"]:
+        """Compatibility alias for :attr:`proof_cache`."""
+
+        return self.proof_cache
+
+    @negative_cache.setter
+    def negative_cache(
+        self, value: Optional["dns.proofcache.NegativeProofCache"]
+    ) -> None:
+        self.proof_cache = value
 
     def read_resolv_conf(self, f: Any) -> None:
         """Process *f* as a file in the /etc/resolv.conf format.  If f is
