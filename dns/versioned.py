@@ -4,6 +4,7 @@
 
 import collections
 import threading
+import typing
 from typing import Callable, Deque, Optional, Set, Union
 
 import dns.exception
@@ -15,6 +16,9 @@ import dns.rdataset
 import dns.rdatatype
 import dns.rdtypes.ANY.SOA
 import dns.zone
+
+if typing.TYPE_CHECKING:
+    import dns.dnssec
 
 
 class UseTransaction(dns.exception.DNSException):
@@ -116,7 +120,11 @@ class Zone(dns.zone.Zone):  # lgtm[py/missing-equals]
             self._readers.add(txn)
             return txn
 
-    def writer(self, replacement: bool = False) -> Transaction:
+    def writer(
+        self,
+        replacement: bool = False,
+        signing_policy: Optional["dns.dnssec.SigningPolicy"] = None,
+    ) -> Transaction:
         event = None
         while True:
             with self._version_lock:
@@ -131,7 +139,10 @@ class Zone(dns.zone.Zone):  # lgtm[py/missing-equals]
                     # short a time as possible.  This is why we call
                     # _setup_version() below.
                     self._write_txn = Transaction(
-                        self, replacement, make_immutable=True
+                        self,
+                        replacement,
+                        make_immutable=True,
+                        signing_policy=signing_policy,
                     )
                     # give up our exclusive right to make a Transaction
                     self._write_event = None

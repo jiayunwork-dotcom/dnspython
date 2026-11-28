@@ -19,13 +19,25 @@ class TransactionManager:
         """Begin a read-only transaction."""
         raise NotImplementedError  # pragma: no cover
 
-    def writer(self, replacement: bool = False) -> "Transaction":
+    def writer(
+        self,
+        replacement: bool = False,
+        signing_policy: Optional[Any] = None,
+    ) -> "Transaction":
         """Begin a writable transaction.
 
         *replacement*, a ``bool``.  If `True`, the content of the
         transaction completely replaces any prior content.  If False,
         the default, then the content of the transaction updates the
         existing content.
+
+        *signing_policy*, an optional signing policy (e.g.
+        ``dns.dnssec.SigningPolicy``).  If not ``None``, then the
+        transaction manager will arrange for the tentative data to be
+        signed according to the policy as part of the commit, so that a
+        reader never observes a committed version without the
+        corresponding signatures.  Managers that do not support signing
+        may ignore or reject this parameter.
         """
         raise NotImplementedError  # pragma: no cover
 
@@ -62,7 +74,7 @@ class TransactionManager:
 
     def from_wire_origin(self) -> Optional[dns.name.Name]:
         """Origin to use in from_wire() calls."""
-        (absolute_origin, relativize, _) = self.origin_information()
+        absolute_origin, relativize, _ = self.origin_information()
         if relativize:
             return absolute_origin
         else:
@@ -441,7 +453,7 @@ class Transaction:
             if rdataset.rdclass != self.manager.get_class():
                 raise ValueError(f"{method} has objects of wrong RdataClass")
             if rdataset.rdtype == dns.rdatatype.SOA:
-                (_, _, origin) = self._origin_information()
+                _, _, origin = self._origin_information()
                 if name != origin:
                     raise ValueError(f"{method} has non-origin SOA")
             self._raise_if_not_empty(method, args)

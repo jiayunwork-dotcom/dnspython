@@ -17,9 +17,9 @@
 
 """Common DNSSEC-related functions and constants."""
 
-
 import base64
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import struct
@@ -1186,6 +1186,460 @@ def _sign_zone_nsec(
         _txn_add_nsec(
             txn, last_secure, zone.origin, zone.rdclass, rrsig_ttl, rrset_signer
         )
+
+
+@dataclasses.dataclass
+class SigningPolicy:
+    """A reusable description of how a zone transaction is to be signed.
+
+    A ``SigningPolicy`` holds everything an incremental signer needs that is
+    not part of the zone data itself: the keys, the signature validity window
+    (or a lifetime relative to a controllable "current time"), and a few
+    knobs.  Pass it to ``dns.zone.Zone.writer()`` (or
+    ``dns.versioned.Zone.writer()``) to get a write transaction whose
+    ``commit()`` atomically applies the data changes and an incremental
+    DNSSEC/NSEC re-signing.
+
+    *keys*, a list of ``(PrivateKey, DNSKEY)`` tuples.  Keys with the SEP
+    flag are treated as KSKs (they sign DNSKEY/CDNSKEY/CDS), the rest as
+    ZSKs; if no SEP flag is used, every key signs every RRset.
+
+    *inception*, a ``datetime``, text, number or ``None``.  The RRSIG
+    inception time.  If ``None`` it defaults to the policy's *now*.
+
+    *expiration*, an absolute RRSIG expiration time, or ``None``.  Exactly
+    one of *expiration* and *lifetime* must be given.
+
+    *lifetime*, an ``int`` number of seconds; the RRSIG expiration is
+    computed as ``inception + lifetime``.
+
+    *now*, a ``datetime``, text, number or ``None``.  The controllable
+    current time used both to default the inception and to decide whether an
+    existing RRSIG is still within its validity period and may be reused.
+    If ``None``, the real current time is used.
+
+    *add_dnskey*, a ``bool``.  If ``True`` the policy's DNSKEYs are added to
+    the origin on each signed commit (duplicates are not created).
+
+    *dnskey_ttl*, an ``int`` or ``None``; the TTL to use when adding
+    DNSKEYs.  If ``None``, the existing DNSKEY TTL or the SOA TTL is used.
+
+    *policy*, a DNSSEC :class:`Policy` or ``None`` for the default policy.
+
+    *deterministic*, a ``bool``; request deterministic signatures when the
+    algorithm supports them.
+
+    *rrset_signer*, an optional callable taking ``(txn, rrset)`` and adding
+    RRSIGs to the transaction.  If ``None`` a signer derived from the
+    policy's keys is used.
+    """
+
+    keys: List[Tuple[PrivateKey, DNSKEY]]
+    inception: Optional[Union[datetime, str, int, float]] = None
+    expiration: Optional[Union[datetime, str, int, float]] = None
+    lifetime: Optional[int] = None
+    now: Optional[Union[datetime, str, int, float]] = None
+    add_dnskey: bool = True
+    dnskey_ttl: Optional[int] = None
+    policy: Optional[Policy] = None
+    deterministic: bool = True
+    rrset_signer: Optional[RRsetSigner] = None
+
+    def _split_keys(
+        self,
+    ) -> Tuple[List[Tuple[PrivateKey, DNSKEY]], List[Tuple[PrivateKey, DNSKEY]]]:
+        ksks: List[Tuple[PrivateKey, DNSKEY]] = []
+        zsks: List[Tuple[PrivateKey, DNSKEY]] = []
+        for key in self.keys:
+            if key[1].flags & Flag.SEP:
+                ksks.append(key)
+            else:
+                zsks.append(key)
+        if not ksks:
+            ksks = list(self.keys)
+        if not zsks:
+            zsks = list(self.keys)
+        return ksks, zsks
+
+    def _resolved_times(self) -> Tuple[int, int, int]:
+        """Return ``(now, inception, expiration)`` as POSIX timestamps."""
+        now_ts = to_timestamp(self.now) if self.now is not None else int(time.time())
+        if self.inception is not None:
+            inception_ts = to_timestamp(self.inception)
+        else:
+            inception_ts = now_ts
+        if self.expiration is not None:
+            expiration_ts = to_timestamp(self.expiration)
+        elif self.lifetime is not None:
+            expiration_ts = inception_ts + self.lifetime
+        else:
+            raise ValueError("expiration or lifetime must be specified")
+        return now_ts, inception_ts, expiration_ts
+
+    def key_tags(self) -> Set[int]:
+        """The key tags of all keys in the policy."""
+        return {key_id(dnskey) for _, dnskey in self.keys}
+
+    def make_rrset_signer(self, zone: "dns.zone.Zone") -> RRsetSigner:
+        """Build the concrete ``(txn, rrset)`` signer for *zone*."""
+        if self.rrset_signer is not None:
+            return self.rrset_signer
+        if zone.origin is None:
+            raise ValueError("no zone origin")
+        ksks, zsks = self._split_keys()
+        _, inception_ts, expiration_ts = self._resolved_times()
+        return functools.partial(
+            default_rrset_signer,
+            signer=zone.origin,
+            ksks=ksks,
+            zsks=zsks,
+            inception=inception_ts,
+            expiration=expiration_ts,
+            lifetime=None,
+            policy=self.policy,
+            origin=zone.origin,
+            deterministic=self.deterministic,
+        )
+
+
+def _is_delegation(
+    txn: dns.transaction.Transaction, name: dns.name.Name, origin: dns.name.Name
+) -> bool:
+    """Is *name* a non-apex delegation point (it has an NS RRset)?
+
+    The origin may be stored in relativized form (the empty name), so the
+    apex check uses the transaction's effective origin.
+    """
+    _, _, effective_origin = txn._origin_information()
+    if effective_origin is not None and name == effective_origin:
+        return False
+    if name == origin:
+        return False
+    return txn.get(name, dns.rdatatype.NS) is not None
+
+
+def _compute_secure_names(
+    txn: dns.transaction.Transaction, origin: dns.name.Name
+) -> Tuple[List[dns.name.Name], Set[dns.name.Name]]:
+    """Return the ordered NSEC chain names and the delegation point set.
+
+    Every name in the zone is part of the NSEC chain, mirroring
+    :func:`sign_zone`.  A name is a delegation point when it is below the
+    origin and has an NS RRset; names beneath a delegation are still
+    enumerated here (their NSEC proofs are needed), but their plain data
+    other than DS is not signed.
+    """
+    delegations: Set[dns.name.Name] = set()
+    secure_names: List[dns.name.Name] = []
+    for name in sorted(txn.iterate_names()):
+        if _is_delegation(txn, name, origin):
+            delegations.add(name)
+        secure_names.append(name)
+    return secure_names, delegations
+
+
+def _rrsig_reusable(
+    rrsig: RRSIG,
+    allowed_tags: Set[int],
+    now_ts: int,
+    inception_ts: int,
+    expiration_ts: int,
+) -> bool:
+    """May an existing *rrsig* be kept instead of re-signing?
+
+    An RRSIG is reused only when every byte of the signed data is still
+    authoritative for it: it was made by one of the policy's keys, its
+    validity window matches the one we would otherwise issue, and it is
+    inside its validity period at the controllable current time.
+    """
+    return (
+        rrsig.key_tag in allowed_tags
+        and rrsig.inception == inception_ts
+        and rrsig.expiration == expiration_ts
+        and rrsig.inception <= now_ts < rrsig.expiration
+    )
+
+
+def _nsec_rdata(
+    name: dns.name.Name,
+    next_name: dns.name.Name,
+    node: Optional[dns.node.Node],
+    rdclass: dns.rdataclass.RdataClass,
+    ttl: int,
+) -> dns.rrset.RRset:
+    # Every chain name comes from iterating the transaction's nodes, so a
+    # node is always present.
+    assert node is not None
+    mandatory_types = {
+        dns.rdatatype.RdataType.RRSIG,
+        dns.rdatatype.RdataType.NSEC,
+    }
+    types = {rdataset.rdtype for rdataset in node.rdatasets} | mandatory_types
+    windows = Bitmap.from_rdtypes(list(types))
+    return dns.rrset.from_rdata(
+        name,
+        ttl,
+        NSEC(
+            rdclass=rdclass,
+            rdtype=dns.rdatatype.RdataType.NSEC,
+            next=next_name,
+            windows=windows,
+        ),
+    )
+
+
+def sign_txn(
+    zone: "dns.zone.Zone",
+    txn: dns.transaction.Transaction,
+    signing_policy: SigningPolicy,
+) -> None:
+    """Incrementally sign the tentative data in *txn*.
+
+    This runs as part of a write transaction's commit, before any new
+    version is published.  It compares the transaction's tentative zone
+    against the currently published zone (the transaction manager's
+    ``nodes`` mapping) and only (re)signs what the changes actually
+    require:
+
+    - RRsets whose rdata or TTL changed, or whose RRSIG is expired / not
+      made by a policy key / has a different validity window, are signed
+      again; unchanged RRsets keep their existing RRSIG bytes.
+    - The NSEC chain is rebuilt from the tentative authoritative
+      boundary, so added/removed names, type-bitmap changes and
+      delegation changes are all reflected; only NSEC RRs whose rdata
+      changed get new RRSIGs.
+    - RRSIG/NSEC records made stale by deletions or by a moving
+      delegation boundary are removed; data beneath a delegation is never
+      signed, and data returning into the authoritative boundary is
+      signed again.
+
+    Raising from this function aborts the whole commit; nothing is
+    published until it returns successfully.
+    """
+
+    if zone.origin is None:
+        raise ValueError("no zone origin")
+    origin = zone.origin
+    now_ts, inception_ts, expiration_ts = signing_policy._resolved_times()
+    policy_tags = signing_policy.key_tags()
+    rrset_signer = signing_policy.make_rrset_signer(zone)
+    rrsig_ttl = zone.get_soa(txn).minimum
+
+    # Optional DNSKEY management (mirrors sign_zone()).  We only add a
+    # DNSKEY that is not already present, so a no-op signed commit does
+    # not churn the version merely by re-adding the same key.
+    if signing_policy.add_dnskey:
+        dnskey_ttl = signing_policy.dnskey_ttl
+        existing_dnskey = txn.get(origin, dns.rdatatype.DNSKEY)
+        if dnskey_ttl is None:
+            if existing_dnskey:
+                dnskey_ttl = existing_dnskey.ttl
+            else:
+                dnskey_ttl = rrsig_ttl
+        existing_key_wire = (
+            {key.to_wire() for key in existing_dnskey}
+            if existing_dnskey is not None
+            else set()
+        )
+        for _, dnskey in signing_policy.keys:
+            if dnskey.to_wire() not in existing_key_wire:
+                txn.add(origin, dnskey_ttl, dnskey)
+
+    # The committed (old) state, keyed like the tentative transaction.
+    old_nodes = zone.nodes
+    secure_names, delegations = _compute_secure_names(txn, origin)
+
+    # A name only survives as a node if it carries at least one
+    # non-DNSSEC rdataset.  Nodes whose business data was all deleted in
+    # the transaction may still hold the previous NSEC/RRSIG records;
+    # those are not "names" for NSEC purposes and must be removed rather
+    # than left as ghost nodes.  The apex always keeps its SOA/NS.
+    _, _, effective_origin = txn._origin_information()
+    apex_names = {n for n in (origin, effective_origin) if n is not None}
+
+    def _has_business_data(name: dns.name.Name, node: Optional[dns.node.Node]) -> bool:
+        if node is None:
+            return False
+        if name in apex_names:
+            return True
+        return any(
+            rdataset.rdtype
+            not in (
+                dns.rdatatype.RRSIG,
+                dns.rdatatype.NSEC,
+                dns.rdatatype.NSEC3,
+                dns.rdatatype.NSEC3PARAM,
+            )
+            for rdataset in node.rdatasets
+        )
+
+    ghost_names = [
+        name
+        for name in txn.iterate_names()
+        if not _has_business_data(name, txn.get_node(name))
+    ]
+    for name in ghost_names:
+        txn.delete(name)
+
+    # Recompute the chain over the surviving authoritative names.
+    secure_names, delegations = _compute_secure_names(txn, origin)
+
+    #
+    # Rebuild the NSEC chain over the tentative authoritative names.
+    #
+    nsec_rrsets: Dict[dns.name.Name, dns.rrset.RRset] = {}
+    for index, name in enumerate(secure_names):
+        next_name = secure_names[index + 1] if index + 1 < len(secure_names) else origin
+        nsec_rrsets[name] = _nsec_rdata(
+            name, next_name, txn.get_node(name), zone.rdclass, rrsig_ttl
+        )
+
+    # Replace NSEC RRs that changed, drop NSEC RRs no longer on the
+    # chain, and (re)sign an NSEC RRset only when its rdata changed or
+    # its existing RRSIG can no longer be reused (wrong window/key or
+    # expired at the controllable current time).
+    for name in list(txn.iterate_names()):
+        old_nsec = txn.get(name, dns.rdatatype.NSEC)
+        new_nsec = nsec_rrsets.get(name)
+        if new_nsec is None:
+            if old_nsec is not None:
+                txn.delete(name, dns.rdatatype.NSEC)
+                txn.delete(name, dns.rdatatype.RRSIG, dns.rdatatype.NSEC)
+            continue
+        old_nsec_rrsig = txn.get(name, dns.rdatatype.RRSIG, dns.rdatatype.NSEC)
+        if old_nsec is None or old_nsec != new_nsec.to_rdataset():
+            if old_nsec is not None:
+                txn.delete(name, dns.rdatatype.NSEC)
+            if old_nsec_rrsig is not None:
+                txn.delete(name, dns.rdatatype.RRSIG, dns.rdatatype.NSEC)
+            txn.add(new_nsec)
+            rrset_signer(txn, new_nsec)
+        elif old_nsec_rrsig is None or not all(
+            _rrsig_reusable(rrsig, policy_tags, now_ts, inception_ts, expiration_ts)
+            for rrsig in old_nsec_rrsig
+        ):
+            # Same NSEC rdata but the old signature is stale (expired,
+            # different validity window, or an unknown key).
+            if old_nsec_rrsig is not None:
+                txn.delete(name, dns.rdatatype.RRSIG, dns.rdatatype.NSEC)
+            rrset_signer(txn, new_nsec)
+        # else: identical NSEC rdata with a reusable RRSIG; keep both
+        # byte for byte.
+
+    #
+    # Sign (or deliberately leave unsigned) every non-DNSSEC RRset at an
+    # authoritative name.
+    #
+    # covered[name] is the set of types for which the node ends up with a
+    # valid RRSIG; anything else in a surviving RRSIG rdataset is stale.
+    covered: Dict[dns.name.Name, Set[int]] = {name: set() for name in secure_names}
+    # Map each name to its closest delegation-point ancestor (possibly
+    # itself).  Because both lists are in DNS name order, a stack of
+    # open delegation points gives the answer in linear time instead of
+    # scanning every delegation for every name.  A name strictly below
+    # this point is outside the authoritative boundary; the delegation
+    # point itself still signs its DS.
+    delegation_ancestor: Dict[dns.name.Name, Optional[dns.name.Name]] = {}
+    open_delegations: List[dns.name.Name] = []
+    for name in secure_names:
+        while open_delegations and not name.is_subdomain(open_delegations[-1]):
+            open_delegations.pop()
+        if name in delegations:
+            open_delegations.append(name)
+            delegation_ancestor[name] = name
+        else:
+            delegation_ancestor[name] = (
+                open_delegations[-1] if open_delegations else None
+            )
+    for name in secure_names:
+        node = txn.get_node(name)
+        assert node is not None  # secure names come from the node map
+        old_node = old_nodes.get(name)
+        parent_delegation = delegation_ancestor[name]
+        is_delegation = parent_delegation is not None and name in delegations
+        for rdataset in node.rdatasets:
+            rdtype = rdataset.rdtype
+            if rdtype in (
+                dns.rdatatype.RRSIG,
+                dns.rdatatype.NSEC,
+                dns.rdatatype.NSEC3,
+                dns.rdatatype.NSEC3PARAM,
+            ):
+                continue
+            if is_delegation and rdtype != dns.rdatatype.DS:
+                # At a delegation point only the DS is authoritative and
+                # signed; NS and glue stay unsigned.
+                continue
+            if (
+                parent_delegation is not None
+                and name != parent_delegation
+                and rdtype != dns.rdatatype.DS
+            ):
+                # Data strictly below a delegation is outside the
+                # authoritative boundary and is not signed.
+                continue
+            allowed_tags = policy_tags
+            if rdtype in (
+                dns.rdatatype.DNSKEY,
+                dns.rdatatype.CDNSKEY,
+                dns.rdatatype.CDS,
+            ):
+                ksks, _ = signing_policy._split_keys()
+                allowed_tags = {key_id(dnskey) for _, dnskey in ksks}
+            old_rdataset = None
+            if old_node is not None:
+                old_rdataset = old_node.get_rdataset(
+                    zone.rdclass, rdtype, rdataset.covers
+                )
+            old_rrsig = txn.get(name, dns.rdatatype.RRSIG, rdtype)
+            unchanged = (
+                old_rdataset is not None
+                and old_rdataset.ttl == rdataset.ttl
+                and old_rdataset == rdataset
+            )
+            reusable = False
+            if unchanged and old_rrsig is not None:
+                reusable = all(
+                    _rrsig_reusable(
+                        rrsig,
+                        allowed_tags,
+                        now_ts,
+                        inception_ts,
+                        expiration_ts,
+                    )
+                    for rrsig in old_rrsig
+                )
+            if reusable:
+                # Keep the existing RRSIG rdataset byte for byte.
+                covered[name].add(rdtype)
+            else:
+                if old_rrsig is not None:
+                    txn.delete(name, dns.rdatatype.RRSIG, rdtype)
+                rrset = dns.rrset.from_rdata(name, rdataset.ttl, *rdataset)
+                rrset_signer(txn, rrset)
+                covered[name].add(rdtype)
+
+    # Remove RRSIGs whose covered type no longer has signed data: the
+    # last business record of a type was deleted, the node vanished, or
+    # the authoritative boundary moved (e.g. a new delegation now
+    # contains the name).  RRSIGs are stored in per-covered-type
+    # rdatasets, so we walk the node rather than a covers=NONE lookup.
+    stale: List[Tuple[dns.name.Name, int]] = []
+    for name in txn.iterate_names():
+        node = txn.get_node(name)
+        if node is None:
+            continue
+        for rdataset in node.rdatasets:
+            if rdataset.rdtype != dns.rdatatype.RRSIG:
+                continue
+            # NSEC RRSIGs are maintained by the chain phase above; every
+            # name on the chain is guaranteed to have a current one.
+            if rdataset.covers == dns.rdatatype.NSEC and name in nsec_rrsets:
+                continue
+            if rdataset.covers not in covered.get(name, set()):
+                stale.append((name, rdataset.covers))
+    for name, covers in stale:
+        txn.delete(name, dns.rdatatype.RRSIG, covers)
 
 
 def _need_pyca(*args, **kwargs):

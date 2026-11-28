@@ -21,6 +21,7 @@ import contextlib
 import io
 import os
 import struct
+import typing
 from typing import (
     Any,
     Callable,
@@ -51,6 +52,9 @@ import dns.transaction
 import dns.ttl
 import dns.zonefile
 from dns.zonetypes import DigestHashAlgorithm, DigestScheme, _digest_hashers
+
+if typing.TYPE_CHECKING:
+    import dns.dnssec
 
 
 class BadZone(dns.exception.DNSException):
@@ -866,8 +870,12 @@ class Zone(dns.transaction.TransactionManager):
     def reader(self) -> "Transaction":
         return Transaction(self, False, Version(self, 1, self.nodes, self.origin))
 
-    def writer(self, replacement: bool = False) -> "Transaction":
-        txn = Transaction(self, replacement)
+    def writer(
+        self,
+        replacement: bool = False,
+        signing_policy: Optional["dns.dnssec.SigningPolicy"] = None,
+    ) -> "Transaction":
+        txn = Transaction(self, replacement, signing_policy=signing_policy)
         txn._setup_version()
         return txn
 
@@ -1094,11 +1102,19 @@ class ImmutableVersion(Version):
 
 
 class Transaction(dns.transaction.Transaction):
-    def __init__(self, zone, replacement, version=None, make_immutable=False):
+    def __init__(
+        self,
+        zone,
+        replacement,
+        version=None,
+        make_immutable=False,
+        signing_policy: Optional["dns.dnssec.SigningPolicy"] = None,
+    ):
         read_only = version is not None
         super().__init__(zone, replacement, read_only)
         self.version = version
         self.make_immutable = make_immutable
+        self.signing_policy = signing_policy
 
     @property
     def zone(self):
@@ -1138,7 +1154,21 @@ class Transaction(dns.transaction.Transaction):
     def _end_transaction(self, commit):
         if self.read_only:
             self.zone._end_read(self)
-        elif commit and len(self.version.changed) > 0:
+        elif commit and (
+            len(self.version.changed) > 0 or self.signing_policy is not None
+        ):
+            if self.signing_policy is not None:
+                # Sign the tentative data first, while everything is still
+                # private to this transaction.  sign_txn() mutates the
+                # writable version in place; if it raises, we must not
+                # publish anything and must release the write slot.
+                try:
+                    import dns.dnssec
+
+                    dns.dnssec.sign_txn(self.zone, self, self.signing_policy)
+                except BaseException:
+                    self.zone._end_write(self)
+                    raise
             if self.make_immutable:
                 factory = self.manager.immutable_version_factory
                 if factory is None:
@@ -1167,7 +1197,7 @@ class Transaction(dns.transaction.Transaction):
         return self.version.get_node(name)
 
     def _origin_information(self):
-        (absolute, relativize, effective) = self.manager.origin_information()
+        absolute, relativize, effective = self.manager.origin_information()
         if absolute is None and self.version.origin is not None:
             # No origin has been committed yet, but we've learned one as part of
             # this txn.  Use it.
