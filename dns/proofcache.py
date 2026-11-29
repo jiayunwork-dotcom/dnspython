@@ -26,6 +26,28 @@ versions make the predecessor's declared interval miss the query name, the
 cache fails closed and asks the ordinary resolver path rather than scanning
 all intervals.  Memory use is O(N) proofs/RRsets plus O(N * name depth)
 ancestor reference entries in the worst case.
+
+Zone versions
+-------------
+
+Every trusted zone is versioned by the serial of its first successfully
+validated SOA.  A later SOA serial ``s`` is compared to the confirmed serial
+``c`` with RFC 1982 arithmetic, ``d = (s - c) mod 2**32``:
+
+* ``d == 0``: same version; the message may supplement the zone's evidence;
+* ``0 < d < 2**31``: a newer version.  The whole import must validate before
+  the zone switches; once the import commits, evidence from the older version
+  no longer influences NODATA/NXDOMAIN, closest-encloser, or delegation
+  decisions, and answers bound to the older version stop matching in the
+  plain resolver caches;
+* ``d == 2**31``: incomparable;
+* ``d > 2**31``: an older version.
+
+Older and incomparable messages never update the zone's evidence or expiry.
+An NSEC's version is fixed by the validated SOA in the same message for the
+same zone; an NSEC without such an SOA is not imported and never takes part
+in answer synthesis.  The confirmed serial is remembered even after the
+evidence itself expires, so stale replays cannot roll the zone back.
 """
 
 from __future__ import annotations
@@ -34,6 +56,7 @@ import bisect
 import heapq
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import (
     Any,
@@ -113,6 +136,71 @@ def _copy_rrset(rrset: dns.rrset.RRset, ttl: Optional[int] = None) -> dns.rrset.
     )
 
 
+_SERIAL_MODULUS = 2**32
+_SERIAL_HALF = 2**31
+
+
+def _serial_relation(new: int, current: Optional[int]) -> str:
+    """Classify SOA serial *new* against the confirmed serial *current*.
+
+    Uses RFC 1982 serial number arithmetic: with
+    ``d = (new - current) mod 2**32``, ``d == 0`` is the same version,
+    ``0 < d < 2**31`` a newer version, ``d == 2**31`` is incomparable, and
+    ``d > 2**31`` is an older version.  A zone with no confirmed serial yet
+    reports ``"first"``.
+    """
+
+    if current is None:
+        return "first"
+    delta = (int(new) - int(current)) % _SERIAL_MODULUS
+    if delta == 0:
+        return "same"
+    if delta < _SERIAL_HALF:
+        return "new"
+    if delta == _SERIAL_HALF:
+        return "incomparable"
+    return "old"
+
+
+class ProofVersion:
+    """Binding between an answer and the zone versions it depends on.
+
+    Answers synthesized from proofs, or received responses bound to imported
+    proofs, carry one of these tokens.  Once any recorded zone switches to a
+    newer version (or the cache is flushed), :meth:`is_current` returns
+    ``False`` and the plain resolver caches treat the answer as expired, so
+    queries started after the switch never see stale negative answers.
+    """
+
+    __slots__ = ("_cache_ref", "_versions")
+
+    def __init__(
+        self, cache: "NegativeProofCache", versions: Mapping[dns.name.Name, int]
+    ) -> None:
+        self._cache_ref = weakref.ref(cache)
+        self._versions = dict(versions)
+
+    @property
+    def versions(self) -> Dict[dns.name.Name, int]:
+        """A snapshot of the bound ``zone -> version id`` mapping."""
+
+        return dict(self._versions)
+
+    def is_current(self) -> bool:
+        """Return whether every bound zone is still at the recorded version."""
+
+        cache = self._cache_ref()
+        if cache is None:
+            return False
+        return cache._versions_current(self._versions)
+
+    def __repr__(self) -> str:
+        zones = ", ".join(
+            f"{zone}@{version}" for zone, version in self._versions.items()
+        )
+        return f"ProofVersion({zones})"
+
+
 @dataclass
 class SOAProof:
     zone: dns.name.Name
@@ -124,6 +212,8 @@ class SOAProof:
     received_at: float
     expires_at: float
     not_before: float
+    serial: int = 0
+    version: int = 0
 
     def valid_at(self, now: float) -> bool:
         return self.not_before <= now < self.expires_at
@@ -144,6 +234,7 @@ class NSECProof:
     not_before: float
     delegation: bool
     serial: int = 0
+    version: int = 0
 
     def valid_at(self, now: float) -> bool:
         return self.not_before <= now < self.expires_at
@@ -168,6 +259,7 @@ class ProofDecision:
     closest_encloser: Optional[dns.name.Name] = None
     next_closer: Optional[dns.name.Name] = None
     wildcard: Optional[dns.name.Name] = None
+    versions: Dict[dns.name.Name, int] = field(default_factory=dict)
 
     @property
     def rcode(self) -> dns.rcode.Rcode:
@@ -184,8 +276,13 @@ class ImportReport:
     accepted_nsec: int = 0
     accepted_soa: int = 0
     ignored_nsec3: int = 0
+    ignored_stale: int = 0
+    ignored_no_soa: int = 0
     expires_at: Optional[float] = None
     zones: Set[dns.name.Name] = field(default_factory=set)
+    switched: Set[dns.name.Name] = field(default_factory=set)
+    stale: Set[dns.name.Name] = field(default_factory=set)
+    versions: Dict[dns.name.Name, int] = field(default_factory=dict)
 
 
 class _ZoneIndex:
@@ -196,8 +293,20 @@ class _ZoneIndex:
         self.known_counts: Dict[dns.name.Name, int] = {}
         self.cut_counts: Dict[dns.name.Name, int] = {}
         self.soa: Optional[SOAProof] = None
+        # The confirmed SOA serial and the cache-wide version id.  Both
+        # survive evidence expiry so stale replays stay rejected.
+        self.soa_serial: Optional[int] = None
+        self.version_id: int = 0
         self.probes = 0
         self.records_examined = 0
+
+    def clear_evidence(self) -> None:
+        # Drop every NSEC-derived fact.  Called when the zone switches to a
+        # newer version so old proofs can no longer influence decisions.
+        self.by_owner.clear()
+        self.owners.clear()
+        self.known_counts.clear()
+        self.cut_counts.clear()
 
     def add_known(self, name: dns.name.Name) -> None:
         current = name
@@ -361,6 +470,10 @@ class NegativeProofCache:
         self.zones: Dict[dns.name.Name, _ZoneIndex] = {}
         self._heap: List[Tuple[float, int, dns.name.Name, dns.name.Name]] = []
         self._proof_serial = 0
+        # Cache-wide monotonic version counter.  Never reset (not even by
+        # flush()) so a ProofVersion token can never collide with a later
+        # zone version.
+        self._version_seq = 0
         self._lock = threading.RLock()
 
         # Observable complexity counters.  last_* are reset by each lookup.
@@ -440,6 +553,15 @@ class NegativeProofCache:
         Invalid or untrusted SOA/NSEC causes ``dns.dnssec.ValidationFailure``
         before any proof from this message is committed.  NSEC3 records are
         counted as ignored rather than trusted.  The AD flag is never read.
+
+        Zone versions follow the SOA serial (RFC 1982 arithmetic).  The first
+        validated SOA establishes the zone's version.  A message whose SOA is
+        a newer version switches the zone only after the whole import
+        validates; the switch discards all older-version evidence.  Messages
+        with an older or incomparable serial are validated but then skipped:
+        they never update the zone's evidence or expiry.  An NSEC is only
+        imported when the same message carries a validated SOA for its zone;
+        without one it is ignored and never participates in synthesis.
         """
 
         if isinstance(message, (bytes, bytearray)):
@@ -458,10 +580,9 @@ class NegativeProofCache:
                 key = (candidate_rrset.name, candidate_rrset.rdclass)
                 rrsig_by_owner.setdefault(key, []).append(candidate_rrset)
 
-        soa_candidates: List[Tuple[dns.name.Name, SOAProof]] = []
+        soa_candidates: List[Tuple[dns.name.Name, SOAProof, int]] = []
         pending_nsec: List[Tuple[Any, ...]] = []
         ignored_nsec3 = 0
-        report_zones: Set[dns.name.Name] = set()
 
         with self._lock:
             # First validate every trustworthy candidate.  Nothing is committed
@@ -488,7 +609,6 @@ class NegativeProofCache:
                     raise dns.dnssec.ValidationFailure(
                         f"no fixed trusted DNSKEY for signer {signer}"
                     )
-                report_zones.add(signer)
 
                 sig_copy = dns.rrset.from_rdata(sig_rrset.name, sig_rrset.ttl, sig)
                 not_before = float(sig.inception)
@@ -511,26 +631,58 @@ class NegativeProofCache:
                         received_at=now,
                         expires_at=float(expires_at),
                         not_before=not_before,
+                        serial=int(soa_rdata.serial),
                     )
-                    soa_candidates.append((signer, proof))
+                    soa_candidates.append((signer, proof, int(soa_rdata.serial)))
                 else:
                     pending_nsec.append(
                         (rrset, sig_copy, signer, not_before, sig_expires)
                     )
 
-            # Resolve NSEC SOA bindings after validation so section order does
-            # not matter.  A SOA in this message supersedes an older one.
+            # Classify each zone's SOA against the confirmed serial.  Older
+            # and incomparable versions are skipped wholesale: neither their
+            # SOA nor their NSECs may update the zone's evidence or expiry.
+            accepted_soa: Dict[dns.name.Name, Tuple[SOAProof, int, str]] = {}
+            stale_zones: Set[dns.name.Name] = set()
+            ignored_stale = 0
+            for signer, proof, serial in soa_candidates:
+                zindex = self.zones.get(signer)
+                current = zindex.soa_serial if zindex is not None else None
+                relation = _serial_relation(serial, current)
+                if relation in ("old", "incomparable"):
+                    stale_zones.add(signer)
+                    ignored_stale += 1
+                else:
+                    accepted_soa[signer] = (proof, serial, relation)
+
+            # Assign version ids for everything this import may commit.  New
+            # ids come from a cache-wide counter so version tokens can never
+            # collide, even across flush().
+            zone_versions: Dict[dns.name.Name, int] = {}
+            for signer, (proof, serial, relation) in accepted_soa.items():
+                if relation == "same":
+                    zindex = self.zones.get(signer)
+                    zone_versions[signer] = zindex.version_id if zindex else 0
+                else:
+                    zone_versions[signer] = self._next_version_locked()
+
+            # Bind NSECs strictly to this message's accepted SOA for their
+            # zone.  Without it an NSEC has no determinable version and never
+            # participates in synthesis.
             nsec_candidates: Dict[dns.name.Name, List[NSECProof]] = {}
-            soa_by_zone = {zname: proof for zname, proof in soa_candidates}
+            ignored_no_soa = 0
             for rrset, sig_copy, signer, not_before, sig_expires in pending_nsec:
-                soa = soa_by_zone.get(signer)
-                if soa is None and signer in self.zones:
-                    soa = self.zones[signer].soa
-                if soa is None or not soa.valid_at(now):
-                    raise dns.dnssec.ValidationFailure(
-                        f"NSEC at {rrset.name} has no valid verified SOA "
-                        f"for {signer}"
-                    )
+                if signer in stale_zones:
+                    ignored_stale += 1
+                    continue
+                entry = accepted_soa.get(signer)
+                if entry is None:
+                    ignored_no_soa += 1
+                    continue
+                soa = entry[0]
+                if not soa.valid_at(now):
+                    ignored_no_soa += 1
+                    continue
 
                 copied = _copy_rrset(rrset)
                 for rdata in rrset:
@@ -554,26 +706,43 @@ class NegativeProofCache:
                         not_before=max(not_before, soa.not_before),
                         delegation=dns.rdatatype.NS in types and rrset.name != signer,
                         serial=self._next_serial_locked(),
+                        version=zone_versions[signer],
                     )
                     nsec_candidates.setdefault(proof.owner, []).append(proof)
 
-            # Commit.
-            report = ImportReport(ignored_nsec3=ignored_nsec3, zones=report_zones)
-            for zname, soa in soa_candidates:
-                zindex = self._zone_locked(zname)
+            # Commit.  A newer version clears the zone's old evidence before
+            # the new proofs are added; the switch happens only now, after
+            # the whole message has validated.
+            report = ImportReport(
+                ignored_nsec3=ignored_nsec3,
+                ignored_stale=ignored_stale,
+                ignored_no_soa=ignored_no_soa,
+                stale=stale_zones,
+            )
+            for signer, (soa, serial, relation) in accepted_soa.items():
+                zindex = self._zone_locked(signer)
+                if relation == "new":
+                    zindex.clear_evidence()
+                    report.switched.add(signer)
+                soa.version = zone_versions[signer]
                 zindex.soa = soa
+                zindex.soa_serial = serial
+                zindex.version_id = zone_versions[signer]
                 report.accepted_soa += 1
+                report.zones.add(signer)
+                report.versions[signer] = zone_versions[signer]
 
             for owner, proofs in nsec_candidates.items():
                 zindex = self._zone_locked(proofs[0].zone)
                 zindex.replace_owner(owner, proofs)
                 report.accepted_nsec += len(proofs)
+                report.zones.add(proofs[0].zone)
                 self.imported += len(proofs)
                 for proof in proofs:
                     self._heap_push_locked(proof.expires_at, proof)
 
-            if soa_candidates or nsec_candidates:
-                expiries = [p.expires_at for _, p in soa_candidates]
+            if accepted_soa or nsec_candidates:
+                expiries = [soa.expires_at for soa, _, _ in accepted_soa.values()]
                 expiries.extend(
                     proof.expires_at
                     for proofs in nsec_candidates.values()
@@ -596,6 +765,60 @@ class NegativeProofCache:
     def _next_serial_locked(self) -> int:
         self._proof_serial += 1
         return self._proof_serial
+
+    def _next_version_locked(self) -> int:
+        self._version_seq += 1
+        return self._version_seq
+
+    def _versions_current(self, versions: Mapping[dns.name.Name, int]) -> bool:
+        with self._lock:
+            for zone, version_id in versions.items():
+                zindex = self.zones.get(zone)
+                if zindex is None or zindex.version_id != version_id:
+                    return False
+            return True
+
+    def current_versions(self) -> Dict[dns.name.Name, int]:
+        """Snapshot of the current ``zone -> version id`` mapping."""
+
+        with self._lock:
+            return {
+                zname: zindex.version_id
+                for zname, zindex in self.zones.items()
+                if zindex.version_id
+            }
+
+    def zone_serial(self, zone: NameLike) -> Optional[int]:
+        """The confirmed SOA serial for *zone*, or ``None`` if not established.
+
+        The serial is remembered even after the zone's evidence expires.
+        """
+
+        zname = _absolute_name(zone)
+        with self._lock:
+            zindex = self.zones.get(zname)
+            return zindex.soa_serial if zindex is not None else None
+
+    def proof_version(
+        self, zones: Optional[Sequence[NameLike]] = None
+    ) -> "ProofVersion":
+        """A :class:`ProofVersion` token for the current zone versions.
+
+        *zones* restricts the token to the given zones; by default every zone
+        with an established version is included.
+        """
+
+        with self._lock:
+            if zones is None:
+                wanted = None
+            else:
+                wanted = {_absolute_name(zone) for zone in zones}
+            versions = {
+                zname: zindex.version_id
+                for zname, zindex in self.zones.items()
+                if zindex.version_id and (wanted is None or zname in wanted)
+            }
+        return ProofVersion(self, versions)
 
     def _heap_push_locked(self, expires_at: float, proof: NSECProof) -> None:
         heapq.heappush(
@@ -832,6 +1055,7 @@ class NegativeProofCache:
                         soa=zindex.soa,
                         nsecs=[proof],
                         closest_encloser=qname,
+                        versions={zindex.zone: zindex.version_id},
                     )
                     if decision.not_before <= now < decision.expires_at:
                         self._hit_locked(decision)
@@ -903,6 +1127,7 @@ class NegativeProofCache:
                 closest_encloser=closest,
                 next_closer=next_closer,
                 wildcard=wildcard,
+                versions={zindex.zone: zindex.version_id},
             )
             if not decision.not_before <= now < decision.expires_at:
                 self._miss_locked("proof-lifetime")
@@ -1034,6 +1259,9 @@ class NegativeProofCache:
             nameserver="negative-proof-cache",
             proof_expiration=decision.expires_at,
             proof_clock=self.clock,
+            proof_version=(
+                ProofVersion(self, decision.versions) if decision.versions else None
+            ),
         )
         return answer
 
@@ -1061,6 +1289,9 @@ class NegativeProofCache:
             capped,
             proof_expiration=expires_at,
             proof_clock=self.clock,
+            proof_version=(
+                ProofVersion(self, report.versions) if report.versions else None
+            ),
         )
 
     # Query API aliases.  get() returns a resolver Answer like the old cache;

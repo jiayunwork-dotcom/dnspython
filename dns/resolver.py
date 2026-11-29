@@ -288,6 +288,7 @@ class Answer:
         port: Optional[int] = None,
         proof_expiration: Optional[float] = None,
         proof_clock: Optional[Callable[[], float]] = None,
+        proof_version: Optional["dns.proofcache.ProofVersion"] = None,
     ) -> None:
         self.qname = qname
         self.rdtype = rdtype
@@ -297,6 +298,7 @@ class Answer:
         self.port = port
         self.proof_expiration = proof_expiration
         self.proof_clock = proof_clock
+        self.proof_version = proof_version
         self.chaining_result = response.resolve_chaining()
         # Copy some attributes out of chaining_result for backwards
         # compatibility and convenience.
@@ -315,9 +317,13 @@ class Answer:
 
         Proof-bound answers use the proof cache's (possibly controlled) clock,
         so placing them in a normal answer cache cannot extend their verified
-        lifetime.
+        lifetime.  An answer bound to a zone version is also expired the
+        moment that zone switches to a newer version, so the plain caches
+        observe the same switch point as the proof cache.
         """
 
+        if self.proof_version is not None and not self.proof_version.is_current():
+            return True
         if self.proof_clock is not None:
             proof_now = self.proof_clock()
             if self.proof_expiration is not None and proof_now >= self.proof_expiration:
@@ -887,9 +893,12 @@ class _Resolution:
         # We got an answer!
         assert response is not None
         assert isinstance(response, dns.message.QueryMessage)
-        response, proof_expiration, proof_clock = self.resolver._bind_proof_response(
-            response
-        )
+        (
+            response,
+            proof_expiration,
+            proof_clock,
+            proof_version,
+        ) = self.resolver._bind_proof_response(response)
         rcode = response.rcode()
         if rcode == dns.rcode.NOERROR:
             try:
@@ -902,6 +911,7 @@ class _Resolution:
                     self.nameserver.answer_port(),
                     proof_expiration=proof_expiration,
                     proof_clock=proof_clock,
+                    proof_version=proof_version,
                 )
             except Exception as e:
                 self.errors.append(
@@ -932,6 +942,7 @@ class _Resolution:
                     response,
                     proof_expiration=proof_expiration,
                     proof_clock=proof_clock,
+                    proof_version=proof_version,
                 )
             except Exception as e:
                 self.errors.append(
@@ -1084,9 +1095,12 @@ class BaseResolver:
         self.rotate = False
         self.ndots = None
 
-    def _bind_proof_response(
-        self, response: dns.message.Message
-    ) -> Tuple[dns.message.Message, Optional[float], Optional[Callable[[], float]]]:
+    def _bind_proof_response(self, response: dns.message.Message) -> Tuple[
+        dns.message.Message,
+        Optional[float],
+        Optional[Callable[[], float]],
+        Optional["dns.proofcache.ProofVersion"],
+    ]:
         """Import verified proofs and cap a received response's TTLs.
 
         Validation/import errors are deliberately non-fatal here: an enabled
@@ -1096,15 +1110,20 @@ class BaseResolver:
 
         proof_cache = self.proof_cache
         if proof_cache is None:
-            return response, None, None
+            return response, None, None, None
         try:
             report = proof_cache.import_response(response)
             if report.expires_at is not None:
                 capped = proof_cache.cap_message_ttls(response, report.expires_at)
-                return capped, report.expires_at, proof_cache.clock
+                proof_version = (
+                    dns.proofcache.ProofVersion(proof_cache, report.versions)
+                    if report.versions
+                    else None
+                )
+                return capped, report.expires_at, proof_cache.clock, proof_version
         except Exception:
             pass
-        return response, None, None
+        return response, None, None, None
 
     def enable_negative_proof_cache(
         self,
