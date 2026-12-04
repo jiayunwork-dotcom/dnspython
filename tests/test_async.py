@@ -988,3 +988,113 @@ class IgnoreErrors(unittest.TestCase):
             self.async_run(abad)
 
         self.assertRaises(dns.message.TrailingJunk, bad)
+
+
+class AsyncSplitNameserverTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = dns.asyncbackend.set_default_backend("asyncio")
+
+    def async_run(self, afunc):
+        return asyncio.run(afunc())
+
+    def test_async_split_cname_chain_and_cache(self):
+        from tests.test_resolver import (
+            _SplitTestNameserver,
+            _SplitUDPServer,
+            _split_response,
+        )
+
+        internal = _SplitUDPServer(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+            )
+        )
+        external = _SplitUDPServer(
+            lambda q: _split_response(
+                q, records=(("b.external.", "A", 300, "198.51.100.77"),)
+            )
+        )
+
+        async def run():
+            with internal, external:
+                res = dns.asyncresolver.Resolver(configure=False)
+                res.nameservers = [_SplitTestNameserver(external.address)]
+                res.timeout = 2.0
+                res.lifetime = 10.0
+                res.cache = dns.resolver.Cache(cleaning_interval=100000)
+                res.set_split_nameservers(
+                    {
+                        dns.name.from_text("internal."): (
+                            _SplitTestNameserver(internal.address),
+                        ),
+                        dns.name.from_text("external."): (
+                            _SplitTestNameserver(external.address),
+                        ),
+                    }
+                )
+                ans1 = await res.resolve("a.internal.", "A")
+                self.assertEqual(ans1[0].address, "198.51.100.77")
+                self.assertEqual(
+                    ans1.qname, dns.name.from_text("a.internal.")
+                )
+                self.assertEqual(
+                    ans1.canonical_name, dns.name.from_text("b.external.")
+                )
+                # Second resolution is served from the cache.
+                ans2 = await res.resolve("a.internal.", "A")
+                self.assertIs(ans1, ans2)
+                # After the alias expires, a direct terminal lookup still
+                # hits the cached terminal record.
+                ans1.expiration = time.time() - 1
+                terminal = await res.resolve("b.external.", "A")
+                self.assertEqual(terminal[0].address, "198.51.100.77")
+                self.assertEqual(len(external.queries), 1)
+                # Validation is shared with the synchronous resolver.
+                with self.assertRaises(ValueError):
+                    res.set_split_nameservers(
+                        {dns.name.from_text("internal", None): (
+                            _SplitTestNameserver(internal.address),
+                        )}
+                    )
+
+        self.async_run(run)
+
+    def test_async_split_routing_and_nxdomain(self):
+        from tests.test_resolver import (
+            _SplitTestNameserver,
+            _SplitUDPServer,
+            _split_response,
+        )
+
+        internal = _SplitUDPServer(
+            lambda q: _split_response(q, rcode=dns.rcode.NXDOMAIN)
+        )
+        public = _SplitUDPServer(
+            lambda q: _split_response(
+                q, records=(("example.com.", "A", 100, "203.0.113.7"),)
+            )
+        )
+
+        async def run():
+            with internal, public:
+                res = dns.asyncresolver.Resolver(configure=False)
+                res.nameservers = [_SplitTestNameserver(public.address)]
+                res.timeout = 2.0
+                res.lifetime = 10.0
+                res.set_split_nameservers(
+                    {
+                        dns.name.from_text("internal."): (
+                            _SplitTestNameserver(internal.address),
+                        )
+                    }
+                )
+                # Routed name stays with the internal group and fails
+                # with NXDOMAIN without contacting the public group.
+                with self.assertRaises(dns.resolver.NXDOMAIN):
+                    await res.resolve("x.internal.", "A")
+                self.assertEqual(public.queries, [])
+                # Unrouted name uses the ordinary nameservers.
+                ans = await res.resolve("example.com.", "A")
+                self.assertEqual(ans[0].address, "203.0.113.7")
+
+        self.async_run(run)

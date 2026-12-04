@@ -108,6 +108,45 @@ The dns.resolver.Resolver and dns.resolver.Answer Classes
       then the default flags as set by the ``dns.message.Message``
       constructor will be used.
 
+   .. automethod:: set_split_nameservers
+
+      Split (per-suffix) nameservers let a single resolver send queries
+      for different names to different upstream groups.  The *routes*
+      argument is a dictionary whose keys are absolute
+      ``dns.name.Name`` suffixes and whose values are non-empty tuples
+      of ``dns.nameserver.Nameserver``::
+
+          import dns.name
+          import dns.nameserver
+          import dns.resolver
+
+          resolver = dns.resolver.Resolver(configure=False)
+          resolver.nameservers = [dns.nameserver.Do53Nameserver("198.51.100.1")]
+          resolver.set_split_nameservers(
+              {
+                  dns.name.from_text("internal."): (
+                      dns.nameserver.Do53Nameserver("10.0.0.53"),
+                  ),
+              }
+          )
+
+      Every absolute query name (including each search candidate and
+      each CNAME target) is matched against the suffixes using the
+      longest matching suffix; only the nameserver tuple of the matching
+      route is used for that name.  A name that matches no route is
+      resolved with the resolver's ordinary ``nameservers``.  Once a
+      group has been selected for a name, failures or negative answers
+      never cause another group to be tried for that name.  A CNAME that
+      points at a name in another group is followed by querying the
+      target name's own group with the original type and class, and
+      records returned by a group are only trusted for the name the
+      group was selected for.
+
+      Passing an empty dictionary disables split resolution.  Each
+      successful call establishes a new routing-table version; a cached
+      answer is only reused by the same resolver instance while the same
+      routing-table version is in effect.
+
 
 .. autoclass:: dns.resolver.Answer
    :members:

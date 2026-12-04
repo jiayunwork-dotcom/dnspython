@@ -18,6 +18,7 @@
 import selectors
 import socket
 import sys
+import threading
 import time
 import unittest
 from io import StringIO
@@ -26,10 +27,17 @@ from unittest.mock import patch
 import dns.win32util
 import pytest
 
+import dns.asyncquery
+import dns.asyncresolver
 import dns.e164
+import dns.flags
 import dns.message
 import dns.name
+import dns.nameserver
+import dns.query
 import dns.quic
+import dns.rcode
+import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
@@ -1242,4 +1250,643 @@ def testZoneForNameLifetimeTimeout():
         with pytest.raises(dns.resolver.LifetimeTimeout):
             dns.resolver.zone_for_name(
                 "1.2.3.4.5.6.7.8.9.10.example.", resolver=res, lifetime=1.0
+            )
+
+
+class _SplitUDPServer(threading.Thread):
+    """A minimal in-process UDP DNS server for split-nameserver tests."""
+
+    def __init__(self, handler):
+        super().__init__(daemon=True)
+        self.handler = handler
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.address = self.sock.getsockname()
+        self.queries = []
+        self._stop_event = threading.Event()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop_event.set()
+        wake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            wake.sendto(b"\x00", self.address)
+        finally:
+            wake.close()
+        self.join(timeout=5)
+        self.sock.close()
+
+    def run(self):
+        self.sock.settimeout(0.2)
+        while not self._stop_event.is_set():
+            try:
+                wire, peer = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                request = dns.message.from_wire(wire)
+            except Exception:
+                continue
+            self.queries.append(request)
+            try:
+                response = self.handler(request)
+            except Exception:
+                continue
+            if response is None:
+                continue
+            try:
+                self.sock.sendto(response.to_wire(), peer)
+            except OSError:
+                pass
+
+
+class _SplitTestNameserver(dns.nameserver.Nameserver):
+    """A plain UDP nameserver aimed at an in-process test server."""
+
+    def __init__(self, address):
+        super().__init__()
+        self.address, self.port = address
+
+    def __str__(self):
+        return f"SplitTest:{self.address}@{self.port}"
+
+    def kind(self):
+        return "SplitTest"
+
+    def is_always_max_size(self):
+        return False
+
+    def answer_nameserver(self):
+        return self.address
+
+    def answer_port(self):
+        return self.port
+
+    def query(
+        self,
+        request,
+        timeout,
+        source,
+        source_port,
+        max_size,
+        one_rr_per_rrset=False,
+        ignore_trailing=False,
+    ):
+        return dns.query.udp(
+            request,
+            self.address,
+            timeout=timeout,
+            port=self.port,
+            source=source,
+            source_port=source_port,
+            raise_on_truncation=True,
+            one_rr_per_rrset=one_rr_per_rrset,
+            ignore_trailing=ignore_trailing,
+            ignore_errors=True,
+            ignore_unexpected=True,
+        )
+
+    async def async_query(
+        self,
+        request,
+        timeout,
+        source,
+        source_port,
+        max_size,
+        backend,
+        one_rr_per_rrset=False,
+        ignore_trailing=False,
+    ):
+        return await dns.asyncquery.udp(
+            request,
+            self.address,
+            timeout=timeout,
+            port=self.port,
+            source=source,
+            source_port=source_port,
+            raise_on_truncation=True,
+            backend=backend,
+            one_rr_per_rrset=one_rr_per_rrset,
+            ignore_trailing=ignore_trailing,
+            ignore_errors=True,
+            ignore_unexpected=True,
+        )
+
+
+def _split_response(request, rcode=dns.rcode.NOERROR, records=(), authority=()):
+    """Build a response to *request*.
+
+    *records* and *authority* are (name_text, rdtype_text, ttl, rdata_text).
+    """
+    response = dns.message.make_response(request)
+    response.set_rcode(rcode)
+    response.flags |= dns.flags.RA
+    for section, items in ((response.answer, records), (response.authority, authority)):
+        for name_text, rdtype_text, ttl, rdata_text in items:
+            rrset = response.find_rrset(
+                section,
+                dns.name.from_text(name_text),
+                dns.rdataclass.IN,
+                dns.rdatatype.from_text(rdtype_text),
+                create=True,
+            )
+            rrset.add(
+                dns.rdata.from_text(dns.rdataclass.IN, rdtype_text, rdata_text),
+                ttl,
+            )
+    return response
+
+
+class SplitNameserverTestCase(unittest.TestCase):
+    def _server(self, handler):
+        return _SplitUDPServer(handler)
+
+    def _resolver(self, default_ns):
+        res = dns.resolver.Resolver(configure=False)
+        res.nameservers = [default_ns]
+        res.timeout = 2.0
+        res.lifetime = 10.0
+        return res
+
+    def _abs(self, text):
+        return dns.name.from_text(text)
+
+    #
+    # Interface / validation
+    #
+
+    def test_set_split_nameservers_validation(self):
+        res = dns.resolver.Resolver(configure=False)
+        ns = _SplitTestNameserver(("127.0.0.1", 1))
+        absolute = self._abs("internal.")
+        relative = dns.name.from_text("internal", None)
+
+        # Success returns None.
+        self.assertIsNone(res.set_split_nameservers({absolute: (ns,)}))
+        # An empty dict disables split resolution and returns None.
+        self.assertIsNone(res.set_split_nameservers({}))
+        self.assertEqual(res._split_nameservers, {})
+
+        # routes must be a dict.
+        for bad in (None, [], [(absolute, (ns,))], "x", 42):
+            with self.assertRaises(ValueError):
+                res.set_split_nameservers(bad)
+        # keys must be absolute Names.
+        for bad_key in (relative, "internal.", 42):
+            with self.assertRaises(ValueError):
+                res.set_split_nameservers({bad_key: (ns,)})
+        # values must be non-empty tuples of Nameserver.
+        for bad_value in ([], (), [ns], ("127.0.0.1",), (ns, "127.0.0.1")):
+            with self.assertRaises(ValueError):
+                res.set_split_nameservers({absolute: bad_value})
+
+    def test_failed_validation_leaves_config_intact(self):
+        res = dns.resolver.Resolver(configure=False)
+        ns = _SplitTestNameserver(("127.0.0.1", 1))
+        routes = {self._abs("internal."): (ns,)}
+        res.set_split_nameservers(routes)
+        before = res._split_nameservers
+        version = res._split_nameservers_version
+        with self.assertRaises(ValueError):
+            res.set_split_nameservers({self._abs("internal."): ()})
+        with self.assertRaises(ValueError):
+            res.set_split_nameservers(
+                {dns.name.from_text("other", None): (ns,)}
+            )
+        self.assertIs(res._split_nameservers, before)
+        self.assertEqual(res._split_nameservers_version, version)
+
+    def test_async_resolver_exposes_interface(self):
+        res = dns.asyncresolver.Resolver(configure=False)
+        ns = _SplitTestNameserver(("127.0.0.1", 1))
+        self.assertIsNone(
+            res.set_split_nameservers({self._abs("internal."): (ns,)})
+        )
+
+    #
+    # Routing semantics
+    #
+
+    def test_longest_suffix_and_default_group(self):
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("host.internal.", "A", 100, "10.1.1.1"),)
+            )
+        )
+        corp = self._server(
+            lambda q: _split_response(
+                q, records=(("host.sub.corp.", "A", 100, "10.2.2.2"),)
+            )
+        )
+        public = self._server(
+            lambda q: _split_response(
+                q, records=(("example.com.", "A", 100, "203.0.113.7"),)
+            )
+        )
+        with internal, corp, public:
+            n_int = _SplitTestNameserver(internal.address)
+            n_corp = _SplitTestNameserver(corp.address)
+            n_pub = _SplitTestNameserver(public.address)
+            res = self._resolver(n_pub)
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("sub.corp."): (n_corp,),
+                    self._abs("corp."): (n_pub,),
+                }
+            )
+            ans = res.resolve("host.internal.", "A")
+            self.assertEqual(ans[0].address, "10.1.1.1")
+            self.assertEqual(
+                [m.question[0].name for m in internal.queries],
+                [self._abs("host.internal.")],
+            )
+            ans = res.resolve("host.sub.corp.", "A")
+            self.assertEqual(ans[0].address, "10.2.2.2")
+            self.assertEqual(
+                [m.question[0].name for m in corp.queries],
+                [self._abs("host.sub.corp.")],
+            )
+            ans = res.resolve("example.com.", "A")
+            self.assertEqual(ans[0].address, "203.0.113.7")
+            self.assertEqual(
+                [m.question[0].name for m in public.queries],
+                [self._abs("example.com.")],
+            )
+
+    def test_negative_and_failure_keep_the_selected_group(self):
+        nx = self._server(
+            lambda q: _split_response(q, rcode=dns.rcode.NXDOMAIN)
+        )
+        refused = self._server(
+            lambda q: _split_response(q, rcode=dns.rcode.REFUSED)
+        )
+        public = self._server(
+            lambda q: _split_response(
+                q, records=(("x.internal.", "A", 100, "203.0.113.9"),)
+            )
+        )
+        with nx, refused, public:
+            n_nx = _SplitTestNameserver(nx.address)
+            n_ref = _SplitTestNameserver(refused.address)
+            n_pub = _SplitTestNameserver(public.address)
+            # NXDOMAIN must not be retried against the default group.
+            res = self._resolver(n_pub)
+            res.set_split_nameservers(
+                {self._abs("internal."): (n_nx,)}
+            )
+            with self.assertRaises(dns.resolver.NXDOMAIN):
+                res.resolve("x.internal.", "A")
+            self.assertEqual(public.queries, [])
+
+            # REFUSED exhausts only the selected group -> NoNameservers.
+            res2 = self._resolver(n_pub)
+            res2.set_split_nameservers(
+                {self._abs("internal."): (n_ref,)}
+            )
+            with self.assertRaises(dns.resolver.NoNameservers):
+                res2.resolve("x.internal.", "A")
+            self.assertEqual(public.queries, [])
+
+    def test_cross_group_cname_trusts_only_owner_group_records(self):
+        def internal_handler(q):
+            name = q.question[0].name
+            if name == self._abs("a.internal."):
+                return _split_response(
+                    q,
+                    records=(
+                        ("a.internal.", "CNAME", 30, "b.external."),
+                        # Glue for the other group must be ignored.
+                        ("b.external.", "A", 30, "198.51.100.1"),
+                    ),
+                )
+            return _split_response(q, rcode=dns.rcode.REFUSED)
+
+        def external_handler(q):
+            self.assertEqual(q.question[0].name, self._abs("b.external."))
+            return _split_response(
+                q, records=(("b.external.", "A", 300, "198.51.100.77"),)
+            )
+
+        internal = self._server(internal_handler)
+        external = self._server(external_handler)
+        with internal, external:
+            n_int = _SplitTestNameserver(internal.address)
+            n_ext = _SplitTestNameserver(external.address)
+            res = self._resolver(n_ext)
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("external."): (n_ext,),
+                }
+            )
+            ans = res.resolve("a.internal.", "A")
+            self.assertEqual(ans.qname, self._abs("a.internal."))
+            self.assertEqual(ans.canonical_name, self._abs("b.external."))
+            self.assertEqual(ans.rrset.name, self._abs("b.external."))
+            self.assertEqual(ans[0].address, "198.51.100.77")
+            self.assertEqual(
+                [m.question[0].name for m in internal.queries],
+                [self._abs("a.internal.")],
+            )
+            self.assertEqual(
+                [m.question[0].name for m in external.queries],
+                [self._abs("b.external.")],
+            )
+            owners = sorted(r.name.to_text() for r in ans.response.answer)
+            self.assertEqual(owners, ["a.internal.", "b.external."])
+            for rrset in ans.response.answer:
+                if rrset.rdtype == dns.rdatatype.A:
+                    self.assertEqual([r.address for r in rrset], ["198.51.100.77"])
+
+    def test_cname_chain_uses_original_type_and_class(self):
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+            )
+        )
+
+        def external_handler(q):
+            question = q.question[0]
+            assert question.rdtype == dns.rdatatype.AAAA
+            assert question.rdclass == dns.rdataclass.IN
+            return _split_response(
+                q, records=(("b.external.", "AAAA", 300, "2001:db8::1"),)
+            )
+
+        external = self._server(external_handler)
+        with internal, external:
+            n_int = _SplitTestNameserver(internal.address)
+            n_ext = _SplitTestNameserver(external.address)
+            res = self._resolver(n_ext)
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("external."): (n_ext,),
+                }
+            )
+            ans = res.resolve("a.internal.", "AAAA")
+            self.assertEqual(str(ans[0]), "2001:db8::1")
+            self.assertEqual(ans.rdtype, dns.rdatatype.AAAA)
+
+    def test_repeated_name_raises_chain_too_long(self):
+        def internal_handler(q):
+            if q.question[0].name == self._abs("a.internal."):
+                return _split_response(
+                    q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+                )
+            return _split_response(q, rcode=dns.rcode.REFUSED)
+
+        external = self._server(
+            lambda q: _split_response(
+                q, records=(("b.external.", "CNAME", 30, "a.internal."),)
+            )
+        )
+        internal = self._server(internal_handler)
+        with internal, external:
+            n_int = _SplitTestNameserver(internal.address)
+            n_ext = _SplitTestNameserver(external.address)
+            res = self._resolver(n_ext)
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("external."): (n_ext,),
+                }
+            )
+            with self.assertRaises(dns.message.ChainTooLong):
+                res.resolve("a.internal.", "A")
+
+    def test_nxdomain_moves_to_next_search_candidate(self):
+        def internal_handler(q):
+            if q.question[0].name == self._abs("host.internal."):
+                return _split_response(q, rcode=dns.rcode.NXDOMAIN)
+            return _split_response(q, rcode=dns.rcode.REFUSED)
+
+        corp = self._server(
+            lambda q: _split_response(
+                q, records=(("host.corp.", "A", 100, "10.9.9.9"),)
+            )
+        )
+        internal = self._server(internal_handler)
+        with internal, corp:
+            n_int = _SplitTestNameserver(internal.address)
+            n_corp = _SplitTestNameserver(corp.address)
+            res = self._resolver(n_corp)
+            res.search = [self._abs("internal."), self._abs("corp.")]
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("corp."): (n_corp,),
+                }
+            )
+            ans = res.resolve("host", "A", search=True)
+            self.assertEqual(ans.qname, self._abs("host.corp."))
+            self.assertEqual(ans[0].address, "10.9.9.9")
+
+    def test_expiration_is_min_reception_plus_ttl(self):
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 10, "b.external."),)
+            )
+        )
+        external = self._server(
+            lambda q: _split_response(
+                q, records=(("b.external.", "A", 300, "198.51.100.5"),)
+            )
+        )
+        with internal, external:
+            n_int = _SplitTestNameserver(internal.address)
+            n_ext = _SplitTestNameserver(external.address)
+            res = self._resolver(n_ext)
+            res.set_split_nameservers(
+                {
+                    self._abs("internal."): (n_int,),
+                    self._abs("external."): (n_ext,),
+                }
+            )
+            before = time.time()
+            ans = res.resolve("a.internal.", "A")
+            self.assertLessEqual(ans.expiration, before + 10 + 1)
+            self.assertGreater(ans.expiration, before + 5)
+
+    def test_nodata_behavior(self):
+        server = self._server(lambda q: _split_response(q))
+        with server:
+            ns = _SplitTestNameserver(server.address)
+            res = self._resolver(ns)
+            res.set_split_nameservers({self._abs("zone."): (ns,)})
+            with self.assertRaises(dns.resolver.NoAnswer):
+                res.resolve("host.zone.", "SRV")
+            ans = res.resolve("host.zone.", "SRV", raise_on_no_answer=False)
+            self.assertIsNone(ans.rrset)
+            self.assertEqual(ans.qname, self._abs("host.zone."))
+
+    #
+    # Caching
+    #
+
+    def _chain_servers(self):
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+            )
+        )
+        external = self._server(
+            lambda q: _split_response(
+                q, records=(("b.external.", "A", 300, "198.51.100.77"),)
+            )
+        )
+        return internal, external
+
+    def _chain_routes(self, res, internal, external):
+        res.set_split_nameservers(
+            {
+                self._abs("internal."): (
+                    _SplitTestNameserver(internal.address),
+                ),
+                self._abs("external."): (
+                    _SplitTestNameserver(external.address),
+                ),
+            }
+        )
+
+    def test_cache_hit_within_same_resolver_and_version(self):
+        internal, external = self._chain_servers()
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.Cache(cleaning_interval=100000)
+            self._chain_routes(res, internal, external)
+            ans1 = res.resolve("a.internal.", "A")
+            n_int = len(internal.queries)
+            n_ext = len(external.queries)
+            ans2 = res.resolve("a.internal.", "A")
+            self.assertIs(ans1, ans2)
+            self.assertEqual(len(internal.queries), n_int)
+            self.assertEqual(len(external.queries), n_ext)
+
+    def test_terminal_lookup_hits_after_alias_expiry(self):
+        internal, external = self._chain_servers()
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.Cache(cleaning_interval=100000)
+            self._chain_routes(res, internal, external)
+            chain = res.resolve("a.internal.", "A")
+            self.assertEqual(chain[0].address, "198.51.100.77")
+            # Expire the alias-bearing chain answer only.
+            chain.expiration = time.time() - 1
+            terminal = res.resolve("b.external.", "A")
+            self.assertEqual(terminal[0].address, "198.51.100.77")
+            self.assertEqual(len(external.queries), 1)
+
+    def test_shared_cache_isolated_per_resolver(self):
+        internal, external = self._chain_servers()
+        with internal, external:
+            shared = dns.resolver.Cache(cleaning_interval=100000)
+            res1 = self._resolver(_SplitTestNameserver(external.address))
+            res1.cache = shared
+            self._chain_routes(res1, internal, external)
+            ans1 = res1.resolve("a.internal.", "A")
+
+            res2 = dns.resolver.Resolver(configure=False)
+            res2.nameservers = [_SplitTestNameserver(external.address)]
+            res2.timeout = 2.0
+            res2.lifetime = 10.0
+            res2.cache = shared
+            # Different routing table -> distinct identity/version keying.
+            res2.set_split_nameservers(
+                {self._abs("other.internal."): (
+                    _SplitTestNameserver(internal.address),
+                )}
+            )
+            ans2 = res2.resolve("b.external.", "A")
+            self.assertIsNot(ans1, ans2)
+            self.assertEqual(ans2[0].address, "198.51.100.77")
+
+    def test_route_update_invalidates_cached_answers(self):
+        internal, external = self._chain_servers()
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.Cache(cleaning_interval=100000)
+            self._chain_routes(res, internal, external)
+            ans1 = res.resolve("a.internal.", "A")
+            before = len(internal.queries)
+            # Re-asserting the table (even identical) creates a new version.
+            self._chain_routes(res, internal, external)
+            ans2 = res.resolve("a.internal.", "A")
+            self.assertIsNot(ans1, ans2)
+            self.assertGreater(len(internal.queries), before)
+
+    def test_lru_cache_variant(self):
+        internal, external = self._chain_servers()
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.LRUCache(100)
+            self._chain_routes(res, internal, external)
+            ans1 = res.resolve("a.internal.", "A")
+            n = len(internal.queries)
+            ans2 = res.resolve("a.internal.", "A")
+            self.assertIs(ans1, ans2)
+            self.assertEqual(len(internal.queries), n)
+            ans1.expiration = time.time() - 1
+            terminal = res.resolve("b.external.", "A")
+            self.assertEqual(terminal[0].address, "198.51.100.77")
+
+    def test_cached_nodata_terminal_mid_chain(self):
+        # A direct NODATA lookup of the terminal name is cached first; a
+        # later chained resolution reaching that name must reuse it and
+        # honor raise_on_no_answer without another wire query.
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+            )
+        )
+        external = self._server(lambda q: _split_response(q))
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.Cache(cleaning_interval=100000)
+            self._chain_routes(res, internal, external)
+            nodata = res.resolve(
+                "b.external.", "A", raise_on_no_answer=False
+            )
+            self.assertIsNone(nodata.rrset)
+            self.assertEqual(len(external.queries), 1)
+            with self.assertRaises(dns.resolver.NoAnswer):
+                res.resolve("a.internal.", "A")
+            # The terminal NODATA came from the cache, no extra query.
+            self.assertEqual(len(external.queries), 1)
+            self.assertEqual(
+                [m.question[0].name for m in internal.queries],
+                [self._abs("a.internal.")],
+            )
+
+    def test_cached_nxdomain_at_cname_target(self):
+        internal = self._server(
+            lambda q: _split_response(
+                q, records=(("a.internal.", "CNAME", 30, "b.external."),)
+            )
+        )
+        external = self._server(
+            lambda q: _split_response(q, rcode=dns.rcode.NXDOMAIN)
+        )
+        with internal, external:
+            res = self._resolver(_SplitTestNameserver(external.address))
+            res.cache = dns.resolver.Cache(cleaning_interval=100000)
+            self._chain_routes(res, internal, external)
+            # Prime the cache with an NXDOMAIN for the target name.
+            with self.assertRaises(dns.resolver.NXDOMAIN):
+                res.resolve("b.external.", "A")
+            self.assertEqual(len(external.queries), 1)
+            # Chained resolution reaches the cached NXDOMAIN without
+            # contacting the external group again.
+            with self.assertRaises(dns.resolver.NXDOMAIN):
+                res.resolve("a.internal.", "A")
+            self.assertEqual(len(external.queries), 1)
+            self.assertEqual(
+                [m.question[0].name for m in internal.queries],
+                [self._abs("a.internal.")],
             )

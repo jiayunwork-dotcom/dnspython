@@ -68,8 +68,8 @@ class Resolver(dns.resolver.BaseResolver):
         type of this method.
         """
 
-        resolution = dns.resolver._Resolution(
-            self, qname, rdtype, rdclass, tcp, raise_on_no_answer, search
+        resolution = self._make_resolution(
+            qname, rdtype, rdclass, tcp, raise_on_no_answer, search
         )
         if not backend:
             backend = dns.asyncbackend.get_default_backend()

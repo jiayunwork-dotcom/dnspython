@@ -23,6 +23,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 import warnings
 from typing import Any, Dict, Iterator, List, Sequence, Tuple, cast
 from urllib.parse import urlparse
@@ -37,6 +38,7 @@ import dns.ipv6
 import dns.message
 import dns.name
 import dns.nameserver
+import dns.opcode
 import dns.query
 import dns.rcode
 import dns.rdata
@@ -46,6 +48,7 @@ import dns.rdtypes.ANY.PTR
 import dns.rdtypes.svcbbase
 import dns.reversename
 import dns.tsig
+import dns.ttl
 
 if sys.platform == "win32":  # pragma: no cover
     import dns.win32util
@@ -420,6 +423,19 @@ class CacheBase:
 
 
 CacheKey = Tuple[dns.name.Name, dns.rdatatype.RdataType, dns.rdataclass.RdataClass]
+
+# A nameserver route maps an absolute ``dns.name.Name`` suffix to the
+# non-empty tuple of ``dns.nameserver.Nameserver`` instances that should
+# answer queries for names in that suffix.
+SplitNameserverRoute = Tuple[dns.nameserver.Nameserver, ...]
+SplitNameserverRoutes = Dict[dns.name.Name, SplitNameserverRoute]
+
+# Keys used by a split resolution in the resolver cache.  In addition to
+# the ordinary (name, rdtype, rdclass) triple they carry the identity of
+# the resolver and the version of its split-nameserver routing table.
+# This keeps entries of different resolvers (even if they share a cache)
+# and different routing-table versions from ever being reused.
+SplitCacheKey = Tuple[object, int, dns.name.Name, dns.rdatatype.RdataType, dns.rdataclass.RdataClass]
 
 
 class Cache(CacheBase):
@@ -903,6 +919,585 @@ class _Resolution:
             return (None, False)
 
 
+class _SplitResolution:
+    """Helper class implementing split-nameserver resolution.
+
+    When a resolver has been configured with
+    ``set_split_nameservers()``, resolution cannot rely on a single
+    upstream to follow a CNAME chain for us.  Instead every name in the
+    resolution -- each search candidate and every CNAME target -- is
+    queried directly from the group of nameservers selected for that
+    absolute name by longest-suffix matching.  Records returned by a
+    group are only trusted for the name the group was selected for;
+    records about other names are ignored, and the relevant name is
+    queried again from its own group.
+
+    Like ``_Resolution`` this class drives the same ``next_request()``,
+    ``next_nameserver()`` and ``query_result()`` state machine so the
+    synchronous and asynchronous I/O loops can share it unchanged.
+    """
+
+    def __init__(
+        self,
+        resolver: "BaseResolver",
+        qname: dns.name.Name | str,
+        rdtype: dns.rdatatype.RdataType | str,
+        rdclass: dns.rdataclass.RdataClass | str,
+        tcp: bool,
+        raise_on_no_answer: bool,
+        search: bool | None,
+    ) -> None:
+        if isinstance(qname, str):
+            qname = dns.name.from_text(qname, None)
+        rdtype = dns.rdatatype.RdataType.make(rdtype)
+        if dns.rdatatype.is_metatype(rdtype):
+            raise NoMetaqueries
+        rdclass = dns.rdataclass.RdataClass.make(rdclass)
+        if dns.rdataclass.is_metaclass(rdclass):
+            raise NoMetaqueries
+        self.resolver = resolver
+        self.qnames_to_try = resolver._get_qnames_to_try(qname, search)
+        self.qnames = self.qnames_to_try[:]
+        self.rdtype = rdtype
+        self.rdclass = rdclass
+        self.tcp = tcp
+        self.raise_on_no_answer = raise_on_no_answer
+        # The whole resolution uses the routing table in effect when it
+        # started, together with the version tag of that table.
+        self.routes: SplitNameserverRoutes = resolver._split_nameservers
+        self.route_version: int = resolver._split_nameservers_version
+        self.cache_identity: object = resolver._cache_identity
+        self.nxdomain_responses: Dict[dns.name.Name, dns.message.QueryMessage] = {}
+        # Per-chain state.
+        self.initial_qname = dns.name.empty
+        self.qname = dns.name.empty
+        self.pending_name: dns.name.Name | None = None
+        self.seen: List[dns.name.Name] = []
+        self.adopted: List[dns.rrset.RRset] = []
+        # Initialize other things to help analysis tools.
+        self.nameservers: List[dns.nameserver.Nameserver] = []
+        self.current_nameservers: List[dns.nameserver.Nameserver] = []
+        self.errors: List[ErrorTuple] = []
+        self.nameserver: dns.nameserver.Nameserver | None = None
+        self.tcp_attempt = False
+        self.retry_with_tcp = False
+        self.request: dns.message.QueryMessage | None = None
+        self.backoff = 0.0
+
+    def _cache_key(
+        self,
+        name: dns.name.Name,
+        rdtype: dns.rdatatype.RdataType,
+        rdclass: dns.rdataclass.RdataClass,
+    ) -> SplitCacheKey:
+        return (self.cache_identity, self.route_version, name, rdtype, rdclass)
+
+    def _select_nameservers(
+        self, name: dns.name.Name
+    ) -> List[dns.nameserver.Nameserver]:
+        """Return the nameserver group selected for the absolute name
+        *name*, using longest-suffix matching against the routing table.
+        If no route matches, the resolver's ordinary nameservers are
+        used.  Once selected for a name, the group never changes for
+        queries of that name.
+        """
+        match: dns.name.Name | None = None
+        for suffix in self.routes:
+            if name.is_subdomain(suffix) and (
+                match is None or len(suffix) > len(match)
+            ):
+                match = suffix
+        if match is not None:
+            nameservers = list(self.routes[match])
+        else:
+            nameservers = self.resolver._enrich_nameservers(
+                self.resolver._nameservers,
+                self.resolver.nameserver_ports,
+                self.resolver.port,
+            )
+        if self.resolver.rotate:
+            random.shuffle(nameservers)
+        return nameservers
+
+    def _make_request(self, name: dns.name.Name) -> dns.message.QueryMessage:
+        request = dns.message.make_query(name, self.rdtype, self.rdclass)
+        if self.resolver.keyname is not None:
+            request.use_tsig(
+                self.resolver.keyring,
+                self.resolver.keyname,
+                algorithm=self.resolver.keyalgorithm,
+            )
+        request.use_edns(
+            self.resolver.edns,
+            self.resolver.ednsflags,
+            self.resolver.payload,
+            options=self.resolver.ednsoptions,
+        )
+        if self.resolver.flags is not None:
+            request.flags = self.resolver.flags
+        return request
+
+    def _begin_hop(self, name: dns.name.Name) -> dns.message.QueryMessage:
+        # Set up a fresh attempt at *name*, using exactly the group
+        # selected for that name and nothing else.
+        self.qname = name
+        self.nameservers = self._select_nameservers(name)
+        self.current_nameservers = self.nameservers[:]
+        self.errors = []
+        self.nameserver = None
+        self.tcp_attempt = False
+        self.retry_with_tcp = False
+        self.backoff = 0.10
+        self.request = self._make_request(name)
+        return self.request
+
+    def _cache_get(self, name: dns.name.Name) -> Answer | None:
+        """Look up *name* in the cache.
+
+        A successful (or no-data) answer is returned.  A cached
+        NXDOMAIN for *name* is recorded against the current search
+        candidate and causes the candidate to be marked as exhausted so
+        the caller moves on to the next search candidate.
+        """
+        if not self.resolver.cache:
+            return None
+        answer = self.resolver.cache.get(
+            self._cache_key(name, self.rdtype, self.rdclass)
+        )
+        if answer is not None:
+            return answer
+        nx = self.resolver.cache.get(
+            self._cache_key(name, dns.rdatatype.ANY, self.rdclass)
+        )
+        if nx is not None and nx.response.rcode() == dns.rcode.NXDOMAIN:
+            self.nxdomain_responses[self.initial_qname] = nx.response
+            return None
+        return None
+
+    def next_request(
+        self,
+    ) -> Tuple[dns.message.QueryMessage | None, Answer | None]:
+        """Get the next request to send, honoring the cache.
+
+        Returns a (request, answer) tuple.  At most one of request or
+        answer will not be None.
+        """
+        while True:
+            if self.pending_name is not None:
+                # Continue a chain at the next (CNAME target) name.
+                name = self.pending_name
+                self.pending_name = None
+            elif len(self.qnames) > 0:
+                # Start a fresh search candidate.
+                self.initial_qname = self.qnames.pop(0)
+                self.seen = []
+                self.adopted = []
+                name = self.initial_qname
+            else:
+                # Every search candidate got NXDOMAIN.
+                raise NXDOMAIN(
+                    qnames=self.qnames_to_try, responses=self.nxdomain_responses
+                )
+
+            # A name may not recur in a chain.  This is checked before
+            # any cache use so cached data cannot hide a loop.
+            if name in self.seen:
+                raise dns.message.ChainTooLong
+            self.seen.append(name)
+
+            cached = self._cache_get(name)
+            if cached is not None:
+                if self.adopted:
+                    # We followed the chain this far; finish it using
+                    # the cached terminal answer.
+                    answer = self._make_answer(cached.response, cached)
+                else:
+                    answer = cached
+                if answer.rrset is None and self.raise_on_no_answer:
+                    raise NoAnswer(response=answer.response)
+                return (None, answer)
+            if self.initial_qname in self.nxdomain_responses:
+                # A cached NXDOMAIN ended this candidate; restart with
+                # the next search candidate.
+                self.pending_name = None
+                continue
+
+            # Fresh wire query for this name.
+            return (self._begin_hop(name), None)
+
+    def next_nameserver(self) -> Tuple[dns.nameserver.Nameserver, bool, float]:
+        if self.retry_with_tcp:
+            assert self.nameserver is not None
+            assert not self.nameserver.is_always_max_size()
+            self.tcp_attempt = True
+            self.retry_with_tcp = False
+            return (self.nameserver, True, 0)
+
+        backoff = 0.0
+        if not self.current_nameservers:
+            if len(self.nameservers) == 0:
+                # The whole selected group is exhausted.  We never fall
+                # back to another group for the same name.
+                raise NoNameservers(request=self.request, errors=self.errors)
+            self.current_nameservers = self.nameservers[:]
+            backoff = self.backoff
+            self.backoff = min(self.backoff * 2, 2)
+
+        self.nameserver = self.current_nameservers.pop(0)
+        self.tcp_attempt = self.tcp or self.nameserver.is_always_max_size()
+        return (self.nameserver, self.tcp_attempt, backoff)
+
+    #
+    # Helpers for building the synthesized final answer.
+    #
+
+    @staticmethod
+    def _new_response(
+        name: dns.name.Name,
+        rdtype: dns.rdatatype.RdataType,
+        rdclass: dns.rdataclass.RdataClass,
+        flags: int | None = None,
+    ) -> dns.message.QueryMessage:
+        """Create an empty response message whose question is *name*.
+
+        RRsets are always inserted via ``find_rrset(create=True)`` (or
+        the helper below) so the message index is kept consistent.
+        """
+        response = dns.message.QueryMessage()
+        response.flags = dns.flags.QR | dns.flags.RD if flags is None else flags
+        response.set_opcode(dns.opcode.QUERY)
+        response.find_rrset(
+            response.question, name, rdclass, rdtype, create=True
+        )
+        return response
+
+    @staticmethod
+    def _add_answer_rrset(
+        response: dns.message.QueryMessage, rrset: dns.rrset.RRset
+    ) -> None:
+        """Append a copy of *rrset* to the answer section, maintaining
+        the message's index.
+        """
+        target = response.find_rrset(
+            response.answer,
+            rrset.name,
+            rrset.rdclass,
+            rrset.rdtype,
+            rrset.covers,
+            create=True,
+        )
+        for rdata in rrset:
+            target.add(rdata, rrset.ttl)
+
+    @staticmethod
+    def _add_authority_rrset(
+        response: dns.message.QueryMessage, rrset: dns.rrset.RRset
+    ) -> None:
+        target = response.find_rrset(
+            response.authority,
+            rrset.name,
+            rrset.rdclass,
+            rrset.rdtype,
+            rrset.covers,
+            create=True,
+        )
+        for rdata in rrset:
+            target.add(rdata, rrset.ttl)
+
+    def _make_answer(
+        self,
+        terminal_response: dns.message.QueryMessage | None,
+        terminal_answer: Answer | None,
+    ) -> Answer:
+        """Assemble the answer for the original search candidate.
+
+        The synthesized response's question is the search candidate,
+        and its answer section contains only the records adopted along
+        the way: the trusted CNAME RRSets and the terminal RRSet.  Only
+        records belonging to a name the corresponding group was
+        selected for are present.
+
+        Exactly one of *terminal_response* (a response just received
+        over the wire) or *terminal_answer* (a cached terminal answer)
+        provides the terminal data.
+        """
+        response = self._new_response(
+            self.initial_qname, self.rdtype, self.rdclass
+        )
+        # The adopted CNAMEs, in chain order.  Copies keep the cached
+        # and received messages untouched.
+        for rrset in self.adopted:
+            self._add_answer_rrset(response, rrset.copy())
+        now = time.time()
+        # expiration is the smallest (reception time + TTL) over every
+        # adopted record.  Records received during this resolution use
+        # the current time as their reception time; a cached terminal
+        # record carries its own previously computed expiration.
+        expiration = now + dns.ttl.MAX_TTL
+        for rrset in self.adopted:
+            expiration = min(expiration, now + rrset.ttl)
+        terminal_rrset: dns.rrset.RRset | None = None
+        if terminal_answer is not None and terminal_answer.rrset is not None:
+            terminal_rrset = terminal_answer.rrset.copy()
+            self._add_answer_rrset(response, terminal_rrset)
+            expiration = min(expiration, terminal_answer.expiration)
+        elif terminal_answer is not None:
+            # A cached NODATA terminal answer: no answer RRSet, but its
+            # authority (e.g. negative-caching SOA) is still relevant.
+            for rrset in terminal_answer.response.authority:
+                self._add_authority_rrset(response, rrset.copy())
+        elif terminal_response is not None:
+            try:
+                terminal_rrset = terminal_response.find_rrset(
+                    terminal_response.answer,
+                    self.qname,
+                    self.rdclass,
+                    self.rdtype,
+                ).copy()
+                self._add_answer_rrset(response, terminal_rrset)
+                expiration = min(expiration, now + terminal_rrset.ttl)
+            except KeyError:
+                # NODATA: preserve the terminal authority (e.g. the
+                # negative-caching SOA) so the TTL minimization in
+                # resolve_chaining() works, but never any answer-section
+                # records, which we do not trust beyond the adopted ones.
+                for rrset in terminal_response.authority:
+                    self._add_authority_rrset(response, rrset.copy())
+        answer = Answer(
+            self.initial_qname,
+            self.rdtype,
+            self.rdclass,
+            response,
+            self.nameserver.answer_nameserver() if self.nameserver else None,
+            self.nameserver.answer_port() if self.nameserver else None,
+        )
+        if answer.chaining_result.minimum_ttl < dns.ttl.MAX_TTL:
+            expiration = min(
+                expiration, now + answer.chaining_result.minimum_ttl
+            )
+        answer.expiration = expiration
+        return answer
+
+    def _record_nxdomain(
+        self, response: dns.message.QueryMessage
+    ) -> Tuple[Answer | None, bool]:
+        # Validate the message the same way _Resolution does, reusing
+        # the resulting Answer for caching if caching is enabled.
+        try:
+            nx_answer = Answer(
+                self.qname, dns.rdatatype.ANY, dns.rdataclass.IN, response
+            )
+        except Exception as e:
+            assert self.nameserver is not None
+            self.errors.append(
+                (
+                    str(self.nameserver),
+                    self.tcp_attempt,
+                    self.nameserver.answer_port(),
+                    e,
+                    response,
+                )
+            )
+            self.nameservers.remove(self.nameserver)
+            return (None, False)
+        self.nxdomain_responses[self.initial_qname] = response
+        if self.resolver.cache:
+            self.resolver.cache.put(
+                self._cache_key(self.qname, dns.rdatatype.ANY, self.rdclass),
+                nx_answer,
+            )
+        # End this candidate; next_request() will take the next one.
+        return (None, True)
+
+    def _handle_noerror(
+        self, response: dns.message.QueryMessage
+    ) -> Tuple[Answer | None, bool]:
+        # Only records whose owner is the exact name this group was
+        # selected for are trusted.  Anything else in the answer
+        # section (including further chain records or negative
+        # conclusions) is ignored and resolved separately.
+        try:
+            terminal = response.find_rrset(
+                response.answer, self.qname, self.rdclass, self.rdtype
+            )
+        except KeyError:
+            terminal = None
+        try:
+            cname = response.find_rrset(
+                response.answer, self.qname, self.rdclass, dns.rdatatype.CNAME
+            )
+        except KeyError:
+            cname = None
+
+        if terminal is not None:
+            # Terminal record for the queried name.  Note a CNAME at the
+            # same owner alongside the requested type is unusual; the
+            # terminal answer takes precedence as in resolve_chaining().
+            answer = self._make_answer(response, None)
+            if self.resolver.cache:
+                # The whole-chain answer, keyed by the candidate...
+                self.resolver.cache.put(
+                    self._cache_key(
+                        self.initial_qname, self.rdtype, self.rdclass
+                    ),
+                    answer,
+                )
+                # ...and a terminal-only answer, so a direct query of the
+                # terminal name hits even after the aliases expire.
+                terminal_only = self._terminal_only_answer(answer, terminal.name)
+                self.resolver.cache.put(
+                    self._cache_key(terminal.name, self.rdtype, self.rdclass),
+                    terminal_only,
+                )
+            if answer.rrset is None and self.raise_on_no_answer:
+                raise NoAnswer(response=answer.response)
+            return (answer, True)
+
+        if cname is not None:
+            # Trust only the CNAME at the queried name and continue the
+            # chain at its (absolute) target, using the original type and
+            # class and the group selected for the target.
+            self.adopted.append(cname.copy())
+            target = cname[0].target
+            if not target.is_absolute():
+                target = target.concatenate(dns.name.root)
+            if len(self.seen) >= dns.message.MAX_CHAIN:
+                raise dns.message.ChainTooLong
+            # Ask the outer loop to fetch the next request; that will
+            # select the target's own nameserver group rather than
+            # reusing this one.
+            self.pending_name = target
+            return (None, True)
+
+        # NOERROR with neither the requested type nor a CNAME at the
+        # queried name: this is no-error/no-data (NODATA).
+        answer = self._make_answer(response, None)
+        if self.resolver.cache:
+            self.resolver.cache.put(
+                self._cache_key(self.initial_qname, self.rdtype, self.rdclass),
+                answer,
+            )
+            terminal_only = self._terminal_only_answer(answer, self.qname)
+            self.resolver.cache.put(
+                self._cache_key(self.qname, self.rdtype, self.rdclass),
+                terminal_only,
+            )
+        if answer.rrset is None and self.raise_on_no_answer:
+            raise NoAnswer(response=answer.response)
+        return (answer, True)
+
+    def _terminal_only_answer(
+        self, answer: Answer, terminal_name: dns.name.Name
+    ) -> Answer:
+        """Return a copy of *answer* suitable for caching under a direct
+        terminal-name lookup: its question and ``qname`` are the
+        terminal name, and its answer section holds only the terminal
+        RRSet (the adopted CNAMEs are dropped).
+
+        Its expiration is derived from the terminal record alone, so it
+        stays valid after the alias records that led to it have expired.
+        """
+        response = self._new_response(
+            terminal_name, self.rdtype, self.rdclass, answer.response.flags
+        )
+        if answer.rrset is not None:
+            self._add_answer_rrset(response, answer.rrset.copy())
+        for rrset in answer.response.authority:
+            self._add_authority_rrset(response, rrset.copy())
+        terminal_only = Answer(
+            terminal_name,
+            self.rdtype,
+            self.rdclass,
+            response,
+            answer.nameserver,
+            answer.port,
+        )
+        # Base the lifetime on the terminal data only; the alias TTLs
+        # must not shorten a direct terminal-name cache entry.
+        now = time.time()
+        if answer.rrset is not None:
+            terminal_only.expiration = now + answer.rrset.ttl
+        elif terminal_only.chaining_result.minimum_ttl < dns.ttl.MAX_TTL:
+            terminal_only.expiration = (
+                now + terminal_only.chaining_result.minimum_ttl
+            )
+        return terminal_only
+
+    def query_result(
+        self, response: dns.message.Message | None, ex: Exception | None
+    ) -> Tuple[Answer | None, bool]:
+        #
+        # returns an (answer: Answer, end_loop: bool) tuple.
+        #
+        assert self.nameserver is not None
+        if ex:
+            # Exception during I/O or from_wire()
+            assert response is None
+            self.errors.append(
+                (
+                    str(self.nameserver),
+                    self.tcp_attempt,
+                    self.nameserver.answer_port(),
+                    ex,
+                    response,
+                )
+            )
+            if (
+                isinstance(ex, dns.exception.FormError)
+                or isinstance(ex, EOFError)
+                or isinstance(ex, OSError)
+                or isinstance(ex, NotImplementedError)
+            ):
+                # This nameserver is no good, take it out of the mix.
+                self.nameservers.remove(self.nameserver)
+            elif isinstance(ex, dns.message.Truncated):
+                if self.tcp_attempt:
+                    # Truncation with TCP is no good!
+                    self.nameservers.remove(self.nameserver)
+                else:
+                    self.retry_with_tcp = True
+            return (None, False)
+        # We got an answer!
+        assert response is not None
+        assert isinstance(response, dns.message.QueryMessage)
+        rcode = response.rcode()
+        if rcode == dns.rcode.NOERROR:
+            return self._handle_noerror(response)
+        elif rcode == dns.rcode.NXDOMAIN:
+            return self._record_nxdomain(response)
+        elif rcode == dns.rcode.YXDOMAIN:
+            yex = YXDOMAIN()
+            self.errors.append(
+                (
+                    str(self.nameserver),
+                    self.tcp_attempt,
+                    self.nameserver.answer_port(),
+                    yex,
+                    response,
+                )
+            )
+            raise yex
+        else:
+            #
+            # We got a response, but we're not happy with the
+            # rcode in it.  We keep using the same group for this
+            # name (only dropping the offending nameserver); we never
+            # switch groups for the same name.
+            #
+            if rcode != dns.rcode.SERVFAIL or not self.resolver.retry_servfail:
+                self.nameservers.remove(self.nameserver)
+            self.errors.append(
+                (
+                    str(self.nameserver),
+                    self.tcp_attempt,
+                    self.nameserver.answer_port(),
+                    dns.rcode.to_text(rcode),
+                    response,
+                )
+            )
+            return (None, False)
+
+
 class BaseResolver:
     """DNS stub resolver."""
 
@@ -977,6 +1572,15 @@ class BaseResolver:
         self.retry_servfail = False
         self.rotate = False
         self.ndots = None
+        # Split-nameserver routing.  An empty table means ordinary
+        # resolution against self.nameservers.
+        self._split_nameservers: SplitNameserverRoutes = {}
+        # Bumped on every successful set_split_nameservers(); tags cache
+        # entries so an updated table is never served old answers.
+        self._split_nameservers_version = 0
+        # Unique identity of this resolver, used to isolate cache entries
+        # between resolvers that happen to share a cache object.
+        self._cache_identity = uuid.uuid4()
 
     def read_resolv_conf(self, f: Any) -> None:
         """Process *f* as a file in the /etc/resolv.conf format.  If f is
@@ -1239,6 +1843,87 @@ class BaseResolver:
         self._enrich_nameservers(nameservers, self.nameserver_ports, self.port)
         self._nameservers = nameservers
 
+    def set_split_nameservers(
+        self, routes: Dict[dns.name.Name, Tuple[dns.nameserver.Nameserver, ...]]
+    ) -> None:
+        """Configure split (per-suffix) nameservers.
+
+        *routes* must be a dictionary whose keys are absolute
+        ``dns.name.Name`` objects and whose values are non-empty tuples
+        of ``dns.nameserver.Nameserver`` instances.  When resolving, an
+        absolute query name is matched against the keys using the
+        longest matching suffix; the associated nameserver tuple is then
+        used for that name.  Names matching no suffix are resolved with
+        the ordinary ``nameservers`` of the resolver.
+
+        Passing an empty dictionary disables split resolution and
+        restores ordinary resolution.
+
+        If *routes* violates any of the type requirements, ``ValueError``
+        is raised and the previously configured routing (if any) remains
+        in effect.
+
+        Each successful call establishes a new version of the routing
+        table; in-flight and later queries use the table in effect when
+        they started, and cached answers from an older version are never
+        reused.
+
+        Returns ``None``.
+        """
+        if not isinstance(routes, dict):
+            raise ValueError(
+                "split nameserver routes must be a dict of absolute "
+                "dns.name.Name to non-empty tuples of "
+                "dns.nameserver.Nameserver"
+            )
+        # Validate everything first so a failure leaves the existing
+        # configuration untouched.
+        validated: SplitNameserverRoutes = {}
+        for key, value in routes.items():
+            if not isinstance(key, dns.name.Name) or not key.is_absolute():
+                raise ValueError(
+                    "split nameserver route keys must be absolute "
+                    f"dns.name.Name objects, got {key!r}"
+                )
+            if not isinstance(value, tuple) or len(value) == 0:
+                raise ValueError(
+                    "split nameserver route values must be non-empty "
+                    f"tuples of dns.nameserver.Nameserver, got {value!r}"
+                )
+            for nameserver in value:
+                if not isinstance(nameserver, dns.nameserver.Nameserver):
+                    raise ValueError(
+                        "split nameserver route values must contain only "
+                        "dns.nameserver.Nameserver instances, got "
+                        f"{nameserver!r}"
+                    )
+            validated[key] = value
+        self._split_nameservers = validated
+        self._split_nameservers_version += 1
+
+    def _make_resolution(
+        self,
+        qname: dns.name.Name | str,
+        rdtype: dns.rdatatype.RdataType | str,
+        rdclass: dns.rdataclass.RdataClass | str,
+        tcp: bool,
+        raise_on_no_answer: bool,
+        search: bool | None,
+    ) -> "_Resolution | _SplitResolution":
+        """Instantiate the resolution helper appropriate for the
+        resolver's current split-nameserver configuration.
+
+        A non-empty routing table selects the split-aware resolution;
+        otherwise ordinary resolution is used.
+        """
+        if self._split_nameservers:
+            return _SplitResolution(
+                self, qname, rdtype, rdclass, tcp, raise_on_no_answer, search
+            )
+        return _Resolution(
+            self, qname, rdtype, rdclass, tcp, raise_on_no_answer, search
+        )
+
 
 class Resolver(BaseResolver):
     """DNS stub resolver."""
@@ -1306,8 +1991,8 @@ class Resolver(BaseResolver):
 
         """
 
-        resolution = _Resolution(
-            self, qname, rdtype, rdclass, tcp, raise_on_no_answer, search
+        resolution = self._make_resolution(
+            qname, rdtype, rdclass, tcp, raise_on_no_answer, search
         )
         start = time.time()
         while True:
