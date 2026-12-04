@@ -33,6 +33,7 @@ import dns.message
 import dns.name
 import dns.quic
 import dns.rdatatype
+import dns.rdtypes.ANY.ZONEMD
 import dns.transaction
 import dns.tsig
 import dns.xfr
@@ -844,6 +845,7 @@ async def _inbound_xfr(
     serial: int | None,
     timeout: float | None,
     expiration: float,
+    expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None = None,
 ) -> Any:
     """Given a socket, does the zone transfer."""
     rdtype = query.question[0].rdtype
@@ -858,7 +860,9 @@ async def _inbound_xfr(
         tcp_sock = cast(dns.asyncbackend.StreamSocket, s)
         tcpmsg = struct.pack("!H", len(wire)) + wire
         await tcp_sock.sendall(tcpmsg, expiration)
-    with dns.xfr.Inbound(txn_manager, rdtype, serial, is_udp) as inbound:
+    with dns.xfr.Inbound(
+        txn_manager, rdtype, serial, is_udp, expected_digest=expected_digest
+    ) as inbound:
         done = False
         tsig_ctx = None
         r: dns.message.Message | None = None
@@ -903,6 +907,7 @@ async def inbound_xfr(
     source_port: int = 0,
     udp_mode: UDPMode = UDPMode.NEVER,
     backend: dns.asyncbackend.Backend | None = None,
+    expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None = None,
 ) -> None:
     """Conduct an inbound transfer and apply it via a transaction from the
     txn_manager.
@@ -910,9 +915,24 @@ async def inbound_xfr(
     *backend*, a ``dns.asyncbackend.Backend``, or ``None``.  If ``None``,
     the default, then dnspython will use the default backend.
 
+    *expected_digest*, an optional
+    :class:`dns.rdtypes.ANY.ZONEMD.ZONEMD` Rdata obtained through an
+    independent channel.  If ``None`` (the default), the transfer is
+    applied without digest verification.  If supplied, *txn_manager*
+    must be a :class:`dns.versioned.Zone` and the digest must match the
+    zone's DNS class, use scheme 1 and hash algorithm 1 (SHA-384) or 2
+    (SHA-512); otherwise ``ValueError`` is raised.  The assembled zone
+    (including an IXFR returned as a full AXFR-style answer, and an
+    up-to-date IXFR answer) is verified against the digest before the
+    new version is published; serial or digest mismatches and committed
+    version conflicts raise :class:`dns.zone.DigestVerificationFailure`,
+    and the zone is left unchanged.  A UDP attempt that asks for a TCP
+    retry reuses the same *expected_digest*.
+
     See :py:func:`dns.query.inbound_xfr()` for the documentation of
     the other parameters, exceptions, and return type of this method.
     """
+    dns.xfr.validate_expected_digest(txn_manager, expected_digest)
     if query is None:
         (query, serial) = dns.xfr.make_query(txn_manager)
     else:
@@ -936,6 +956,7 @@ async def inbound_xfr(
                     serial,
                     timeout,
                     expiration,  # pyright: ignore
+                    expected_digest,
                 ):
                     pass
                 return
@@ -948,6 +969,12 @@ async def inbound_xfr(
     )
     async with s:
         async for _ in _inbound_xfr(  # pyright: ignore
-            txn_manager, s, query, serial, timeout, expiration  # pyright: ignore
+            txn_manager,
+            s,
+            query,
+            serial,
+            timeout,
+            expiration,  # pyright: ignore
+            expected_digest,
         ):
             pass

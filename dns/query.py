@@ -40,6 +40,7 @@ import dns.quic
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
+import dns.rdtypes.ANY.ZONEMD
 import dns.transaction
 import dns.tsig
 import dns.xfr
@@ -1547,6 +1548,7 @@ def _inbound_xfr(
     serial: int | None,
     timeout: float | None,
     expiration: float | None,
+    expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None = None,
 ) -> Any:
     """Given a socket, does the zone transfer."""
     rdtype = query.question[0].rdtype
@@ -1559,7 +1561,9 @@ def _inbound_xfr(
     else:
         tcpmsg = struct.pack("!H", len(wire)) + wire
         _net_write(s, tcpmsg, expiration)
-    with dns.xfr.Inbound(txn_manager, rdtype, serial, is_udp) as inbound:
+    with dns.xfr.Inbound(
+        txn_manager, rdtype, serial, is_udp, expected_digest=expected_digest
+    ) as inbound:
         done = False
         tsig_ctx = None
         r: dns.message.Message | None = None
@@ -1720,6 +1724,7 @@ def inbound_xfr(
     source: str | None = None,
     source_port: int = 0,
     udp_mode: UDPMode = UDPMode.NEVER,
+    expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None = None,
 ) -> None:
     """Conduct an inbound transfer and apply it via a transaction from the
     txn_manager.
@@ -1755,8 +1760,23 @@ def inbound_xfr(
     ``dns.query.UDPMode.ONLY``, which means "try UDP and raise
     ``dns.xfr.UseTCP`` if it does not succeed.
 
+    *expected_digest*, an optional
+    :class:`dns.rdtypes.ANY.ZONEMD.ZONEMD` Rdata obtained through an
+    independent channel.  If ``None`` (the default), the transfer is
+    applied without digest verification.  If supplied, *txn_manager*
+    must be a :class:`dns.versioned.Zone` and the digest must match the
+    zone's DNS class, use scheme 1 and hash algorithm 1 (SHA-384) or 2
+    (SHA-512); otherwise ``ValueError`` is raised.  The assembled zone
+    (including an IXFR returned as a full AXFR-style answer, and an
+    up-to-date IXFR answer) is verified against the digest before the
+    new version is published; serial or digest mismatches and committed
+    version conflicts raise :class:`dns.zone.DigestVerificationFailure`,
+    and the zone is left unchanged.  A UDP attempt that asks for a TCP
+    retry reuses the same *expected_digest*.
+
     Raises on errors.
     """
+    dns.xfr.validate_expected_digest(txn_manager, expected_digest)
     if query is None:
         (query, serial) = dns.xfr.make_query(txn_manager)
     else:
@@ -1772,7 +1792,13 @@ def inbound_xfr(
             _connect(s, destination, expiration)
             try:
                 for _ in _inbound_xfr(
-                    txn_manager, s, query, serial, timeout, expiration
+                    txn_manager,
+                    s,
+                    query,
+                    serial,
+                    timeout,
+                    expiration,
+                    expected_digest,
                 ):
                     pass
                 return
@@ -1782,5 +1808,13 @@ def inbound_xfr(
 
     with make_socket(af, socket.SOCK_STREAM, source) as s:
         _connect(s, destination, expiration)
-        for _ in _inbound_xfr(txn_manager, s, query, serial, timeout, expiration):
+        for _ in _inbound_xfr(
+            txn_manager,
+            s,
+            query,
+            serial,
+            timeout,
+            expiration,
+            expected_digest,
+        ):
             pass

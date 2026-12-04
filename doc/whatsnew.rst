@@ -3,6 +3,23 @@
 What's New in dnspython
 =======================
 
+2.9.0
+-----
+
+* ``dns.xfr.Inbound``, ``dns.query.inbound_xfr()`` and
+  ``dns.asyncquery.inbound_xfr()`` now accept an ``expected_digest``
+  keyword argument carrying a caller-supplied ``ZONEMD`` Rdata from an
+  independent channel.  When supplied, the transfer target must be a
+  ``dns.versioned.Zone`` using the same DNS class, and the digest must
+  use ZONEMD scheme 1 with hash algorithm 1 (SHA-384) or 2 (SHA-512);
+  otherwise ``ValueError`` is raised.  The fully assembled zone (for
+  AXFR, IXFR deltas, IXFR full answers and up-to-date IXFR answers) is
+  verified against the supplied digest before the new version is
+  published, including the apex SOA serial; IXFR baseline serial and
+  committed-version conflict checks raise
+  ``dns.zone.DigestVerificationFailure``.  Failed or incomplete
+  transfers leave the published zone and existing readers unchanged.
+
 2.8.0
 -----
 

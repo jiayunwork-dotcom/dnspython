@@ -84,6 +84,53 @@ class DigestVerificationFailure(dns.exception.DNSException):
     """The ZONEMD digest failed to verify."""
 
 
+def _compute_zone_digest(
+    items: Iterable[Tuple[dns.name.Name, dns.node.Node]],
+    origin: dns.name.Name | None,
+    relativize: bool,
+    hash_algorithm: DigestHashAlgorithm,
+    scheme: DigestScheme = DigestScheme.SIMPLE,
+) -> bytes:
+    """Compute the ZONEMD digest over the zone data in *items*.
+
+    This is the same algorithm as :meth:`Zone._compute_digest`, but it
+    operates on an arbitrary mapping of names to nodes (e.g. the nodes
+    of a pending :class:`Version`) so that a transfer can be verified
+    before its new version is published.
+
+    The apex ZONEMD RRset is excluded from the digest, as required by
+    RFC 8976.
+    """
+    hashinfo = _digest_hashers.get(hash_algorithm)
+    if not hashinfo:
+        raise UnsupportedDigestHashAlgorithm
+    if scheme != DigestScheme.SIMPLE:
+        raise UnsupportedDigestScheme
+
+    if relativize:
+        origin_name = dns.name.empty
+    else:
+        assert origin is not None
+        origin_name = origin
+    hasher = hashinfo()
+    for name, node in sorted(items):
+        rrnamebuf = name.to_digestable(origin)
+        for rdataset in sorted(node, key=lambda rds: (rds.rdtype, rds.covers)):
+            if name == origin_name and dns.rdatatype.ZONEMD in (
+                rdataset.rdtype,
+                rdataset.covers,
+            ):
+                continue
+            rrfixed = struct.pack(
+                "!HHI", rdataset.rdtype, rdataset.rdclass, rdataset.ttl
+            )
+            rdatas = [rdata.to_digestable(origin) for rdata in rdataset]
+            for rdata in sorted(rdatas):
+                rrlen = struct.pack("!H", len(rdata))
+                hasher.update(rrnamebuf + rrfixed + rrlen + rdata)
+    return hasher.digest()
+
+
 def _validate_name(
     name: dns.name.Name,
     origin: dns.name.Name | None,
@@ -803,34 +850,13 @@ class Zone(dns.transaction.TransactionManager):
         hash_algorithm: DigestHashAlgorithm,
         scheme: DigestScheme = DigestScheme.SIMPLE,
     ) -> bytes:
-        hashinfo = _digest_hashers.get(hash_algorithm)
-        if not hashinfo:
-            raise UnsupportedDigestHashAlgorithm
-        if scheme != DigestScheme.SIMPLE:
-            raise UnsupportedDigestScheme
-
-        if self.relativize:
-            origin_name = dns.name.empty
-        else:
-            assert self.origin is not None
-            origin_name = self.origin
-        hasher = hashinfo()
-        for name, node in sorted(self.items()):
-            rrnamebuf = name.to_digestable(self.origin)
-            for rdataset in sorted(node, key=lambda rds: (rds.rdtype, rds.covers)):
-                if name == origin_name and dns.rdatatype.ZONEMD in (
-                    rdataset.rdtype,
-                    rdataset.covers,
-                ):
-                    continue
-                rrfixed = struct.pack(
-                    "!HHI", rdataset.rdtype, rdataset.rdclass, rdataset.ttl
-                )
-                rdatas = [rdata.to_digestable(self.origin) for rdata in rdataset]
-                for rdata in sorted(rdatas):
-                    rrlen = struct.pack("!H", len(rdata))
-                    hasher.update(rrnamebuf + rrfixed + rrlen + rdata)
-        return hasher.digest()
+        return _compute_zone_digest(
+            self.items(),
+            self.origin,
+            self.relativize,
+            hash_algorithm,
+            scheme,
+        )
 
     def compute_digest(
         self,

@@ -29,11 +29,14 @@ import dns.rdtypes
 import dns.rdtypes.ANY
 import dns.rdtypes.ANY.SMIMEA
 import dns.rdtypes.ANY.SOA
+import dns.rdtypes.ANY.ZONEMD
 import dns.rdtypes.svcbbase
 import dns.serial
 import dns.transaction
 import dns.tsig
+import dns.versioned
 import dns.zone
+import dns.zonetypes
 
 
 class TransferError(dns.exception.DNSException):
@@ -53,6 +56,50 @@ class UseTCP(dns.exception.DNSException):
     """This IXFR cannot be completed with UDP."""
 
 
+def validate_expected_digest(
+    txn_manager: dns.transaction.TransactionManager,
+    expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None,
+) -> None:
+    """Validate the ``expected_digest`` argument of a verified transfer.
+
+    If *expected_digest* is ``None``, this is a no-op and the transfer
+    behaves as before.  Otherwise all of the following must hold, or
+    ``ValueError`` is raised:
+
+    * *txn_manager* is a :class:`dns.versioned.Zone`;
+    * *expected_digest* is a
+      :class:`dns.rdtypes.ANY.ZONEMD.ZONEMD` Rdata;
+    * its DNS class equals the zone's DNS class;
+    * its ZONEMD scheme is ``1`` (SIMPLE);
+    * its hash algorithm is ``1`` (SHA-384) or ``2`` (SHA-512).
+    """
+    if expected_digest is None:
+        return
+    if not isinstance(txn_manager, dns.versioned.Zone):
+        raise ValueError(
+            "expected_digest requires the transfer target to be a "
+            "dns.versioned.Zone"
+        )
+    if not isinstance(expected_digest, dns.rdtypes.ANY.ZONEMD.ZONEMD):
+        raise ValueError(
+            "expected_digest must be a dns.rdtypes.ANY.ZONEMD.ZONEMD Rdata"
+        )
+    if expected_digest.rdclass != txn_manager.get_class():
+        raise ValueError(
+            "expected_digest Rdata DNS class does not match the zone class"
+        )
+    if expected_digest.scheme != dns.zonetypes.DigestScheme.SIMPLE:
+        raise ValueError("expected_digest scheme must be 1 (ZONEMD SIMPLE)")
+    if expected_digest.hash_algorithm not in (
+        dns.zonetypes.DigestHashAlgorithm.SHA384,
+        dns.zonetypes.DigestHashAlgorithm.SHA512,
+    ):
+        raise ValueError(
+            "expected_digest hash_algorithm must be 1 (SHA-384) or "
+            "2 (SHA-512)"
+        )
+
+
 class Inbound:
     """
     State machine for zone transfers.
@@ -64,6 +111,7 @@ class Inbound:
         rdtype: dns.rdatatype.RdataType = dns.rdatatype.AXFR,
         serial: int | None = None,
         is_udp: bool = False,
+        expected_digest: dns.rdtypes.ANY.ZONEMD.ZONEMD | None = None,
     ):
         """Initialize an inbound zone transfer.
 
@@ -76,6 +124,26 @@ class Inbound:
 
         *is_udp*, a ``bool`` indidicates if UDP is being used for this
         XFR.
+
+        *expected_digest* is an optional caller-supplied
+        :class:`dns.rdtypes.ANY.ZONEMD.ZONEMD` Rdata, obtained through
+        an independent channel.  If ``None`` (the default), the transfer
+        is processed without digest verification.  If supplied, the
+        transfer target must be a :class:`dns.versioned.Zone`, the
+        digest must use the zone's DNS class, ZONEMD scheme ``1`` and
+        hash algorithm ``1`` (SHA-384) or ``2`` (SHA-512); otherwise
+        ``ValueError`` is raised.
+
+        When a digest is supplied, the fully assembled zone is checked
+        against it before the new version is published: the apex SOA
+        serial and the computed ZONEMD digest bytes must match
+        *expected_digest*.  For an IXFR carrying a delta or an
+        up-to-date answer, the SOA serial of the committed zone at the
+        time of the first :meth:`process_message` call must also equal
+        the IXFR request serial.  If the committed zone version changed
+        after the transfer started, or any serial or digest check
+        fails, :class:`dns.zone.DigestVerificationFailure` is raised and
+        no partial result is published.
         """
         self.txn_manager = txn_manager
         self.txn: dns.transaction.Transaction | None = None
@@ -91,12 +159,22 @@ class Inbound:
         else:
             raise ValueError("rdtype is not IXFR or AXFR")
         self.serial = serial
+        # The original IXFR request serial; self.serial is updated while
+        # processing an IXFR delta sequence.
+        self.request_serial = serial
         self.is_udp = is_udp
+        self.expected_digest = expected_digest
+        validate_expected_digest(txn_manager, expected_digest)
         (_, _, self.origin) = txn_manager.origin_information()
         self.soa_rdataset: dns.rdataset.Rdataset | None = None
         self.done = False
         self.expecting_SOA = False
         self.delete_mode = False
+        # Identity and apex SOA serial of the committed zone version when
+        # the first process_message() call starts the transfer.  These
+        # pin the baseline the transfer is allowed to build on.
+        self.baseline_version_id: int | None = None
+        self.baseline_soa_serial: int | None = None
 
     def process_message(self, message: dns.message.Message) -> bool:
         """Process one message in the transfer.
@@ -109,6 +187,8 @@ class Inbound:
         """
         if self.txn is None:
             self.txn = self.txn_manager.writer(not self.incremental)
+            if self.expected_digest is not None:
+                self._pin_baseline()
         rcode = message.rcode()
         if rcode != dns.rcode.NOERROR:
             raise TransferError(rcode)
@@ -142,6 +222,14 @@ class Inbound:
                     #
                     # We're already up-to-date.
                     #
+                    if self.expected_digest is not None:
+                        # The transfer carries no changes, but we still
+                        # verify the complete current zone against the
+                        # caller-supplied digest.  On success the current
+                        # published version is kept; no new version is
+                        # committed.
+                        self._check_baseline_serial_matches_request()
+                        self._verify_assembled_digest()
                     self.done = True
                 elif dns.serial.Serial(soa.serial) < self.serial:
                     # It went backwards!
@@ -193,6 +281,13 @@ class Inbound:
                     if self.incremental and self.serial != soa.serial:
                         raise dns.exception.FormError("unexpected end of IXFR sequence")
                     self.txn.replace(name, rdataset)
+                    if self.expected_digest is not None:
+                        # Everything has been assembled into the pending
+                        # transaction.  Verify serial, digest and version
+                        # conflict before publishing the new version.  A
+                        # failure raises and the context manager rolls the
+                        # transaction back, so no change becomes visible.
+                        self._verify_assembled_digest()
                     self.txn.commit()
                     self.txn = None
                     self.done = True
@@ -209,6 +304,11 @@ class Inbound:
                                 raise dns.exception.FormError(
                                     "IXFR base serial mismatch"
                                 )
+                            if self.expected_digest is not None:
+                                # This is a delta IXFR, so the committed
+                                # zone at the first process_message call
+                                # must be the base the request serial names.
+                                self._check_baseline_serial_matches_request()
                         else:
                             # This is the start of an IXFR addition set
                             self.serial = soa.serial
@@ -244,6 +344,91 @@ class Inbound:
             #
             raise dns.exception.FormError("unexpected end of UDP IXFR")
         return self.done
+
+    #
+    # ZONEMD expected-digest verification
+    #
+
+    def _verified_zone(self) -> dns.versioned.Zone:
+        # validate_expected_digest() in __init__ guarantees the manager
+        # is a dns.versioned.Zone whenever expected_digest is not None.
+        return cast(dns.versioned.Zone, self.txn_manager)
+
+    def _pin_baseline(self) -> None:
+        """Record the committed zone version the transfer starts from.
+
+        This is called from the first :meth:`process_message` call, after
+        the transfer's writer transaction has been acquired.  The version
+        id is used later to detect a competing commit, and the apex SOA
+        serial is used for the IXFR request-serial check.
+        """
+        zone = self._verified_zone()
+        with zone.reader() as reader:
+            assert reader.version is not None
+            self.baseline_version_id = reader.version.id
+            soa_rdataset = reader.get(self.origin, dns.rdatatype.SOA)
+        if soa_rdataset is not None and len(soa_rdataset) > 0:
+            soa = cast(dns.rdtypes.ANY.SOA.SOA, soa_rdataset[0])
+            self.baseline_soa_serial = soa.serial
+
+    def _check_baseline_serial_matches_request(self) -> None:
+        if self.baseline_soa_serial != self.request_serial:
+            raise dns.zone.DigestVerificationFailure(
+                "the SOA serial of the committed zone at the first "
+                "process_message call does not match the IXFR request "
+                "serial"
+            )
+
+    def _verify_assembled_digest(self) -> None:
+        """Verify the fully assembled pending zone against the digest.
+
+        Checks the committed version conflict, the assembled apex SOA
+        serial and the computed ZONEMD digest bytes.  Raises
+        :class:`dns.zone.DigestVerificationFailure` on any mismatch.
+        """
+        expected = self.expected_digest
+        if expected is None:
+            return
+        zone = self._verified_zone()
+        assert self.baseline_version_id is not None
+        # Another write transaction must not have published a new version
+        # after the baseline was pinned.  This can only be reached through
+        # the IXFR-to-AXFR transaction replacement window in normal use,
+        # but the check is enforced unconditionally for verified transfers.
+        with zone.reader() as current_reader:
+            assert current_reader.version is not None
+            current_version_id = current_reader.version.id
+        if current_version_id != self.baseline_version_id:
+            raise dns.zone.DigestVerificationFailure(
+                "the committed zone version changed after the transfer "
+                "started; refusing to publish this transfer"
+            )
+        assert self.txn is not None
+        txn = cast(dns.zone.Transaction, self.txn)
+        soa_rdataset = txn.get(self.origin, dns.rdatatype.SOA)
+        if soa_rdataset is None or len(soa_rdataset) == 0:
+            raise dns.zone.DigestVerificationFailure(
+                "the assembled zone has no apex SOA RRset"
+            )
+        soa = cast(dns.rdtypes.ANY.SOA.SOA, soa_rdataset[0])
+        if soa.serial != expected.serial:
+            raise dns.zone.DigestVerificationFailure(
+                "the assembled zone apex SOA serial does not match the "
+                "serial in expected_digest"
+            )
+        assert txn.version is not None
+        computed = dns.zone._compute_zone_digest(
+            txn.version.items(),
+            zone.origin,
+            zone.relativize,
+            expected.hash_algorithm,
+            expected.scheme,
+        )
+        if computed != expected.digest:
+            raise dns.zone.DigestVerificationFailure(
+                "the ZONEMD digest computed over the assembled zone does "
+                "not match expected_digest"
+            )
 
     #
     # Inbounds are context managers.
