@@ -92,6 +92,87 @@ class RendererTestCase(unittest.TestCase):
         expected.id = message.id
         self.assertEqual(message, expected)
 
+    def test_multi_tsig_toobig_retry_with_same_context(self):
+        # A frame that is too large for a 512-byte renderer after the
+        # records are added must raise TooBig, roll the output back to the
+        # pre-signature bytes, and leave the chain context reusable for a
+        # shrunk replacement frame signed with the same context.
+        qname = dns.name.from_text("foo.example")
+        keyring = dns.tsigkeyring.from_text({"key": "12345678"})
+        keyname = next(iter(keyring))
+
+        # Common prefix frame; ctx=None starts the chain.
+        r0 = dns.renderer.Renderer(flags=dns.flags.RD, max_size=65535)
+        r0.add_question(qname, dns.rdatatype.A)
+        r0.write_header()
+        ctx = r0.add_multi_tsig(
+            None,
+            keyname,
+            keyring[keyname],
+            300,
+            r0.id,
+            0,
+            b"",
+            b"",
+            dns.tsig.HMAC_SHA256,
+        )
+        w0 = r0.get_wire()
+
+        # Records that fit in 512 bytes but leave no room for the TSIG RR.
+        txt = '"' + "x" * 255 + '" "' + "y" * 150 + '"'
+        big_rrset = dns.rdataset.from_text("in", "txt", 30, txt)
+        r1 = dns.renderer.Renderer(flags=dns.flags.RD, max_size=512)
+        r1.add_question(qname, dns.rdatatype.A)
+        r1.add_rdataset(
+            dns.renderer.ADDITIONAL, dns.name.from_text("big.example"), big_rrset
+        )
+        r1.write_header()
+        pre_sign_wire = r1.get_wire()
+        self.assertLessEqual(len(pre_sign_wire), 512)
+
+        with self.assertRaises(dns.exception.TooBig):
+            r1.add_multi_tsig(
+                ctx,
+                keyname,
+                keyring[keyname],
+                300,
+                r1.id,
+                0,
+                b"",
+                b"",
+                dns.tsig.HMAC_SHA256,
+            )
+
+        # The failed signing left the renderer output at the pre-sign bytes
+        # and did not consume the context.
+        self.assertEqual(r1.get_wire(), pre_sign_wire)
+
+        # Shrink the frame (drop the oversized record) and retry with the
+        # exact same context.
+        r2 = dns.renderer.Renderer(flags=dns.flags.RD, max_size=512)
+        r2.add_question(qname, dns.rdatatype.A)
+        r2.write_header()
+        ctx = r2.add_multi_tsig(
+            ctx,
+            keyname,
+            keyring[keyname],
+            300,
+            r2.id,
+            0,
+            b"",
+            b"",
+            dns.tsig.HMAC_SHA256,
+        )
+        w1 = r2.get_wire()
+        self.assertLessEqual(len(w1), 512)
+
+        # The receiver chains its own context and verifies both frames.
+        m0 = dns.message.from_wire(w0, keyring=keyring, multi=True)
+        m1 = dns.message.from_wire(
+            w1, keyring=keyring, multi=True, tsig_ctx=m0.tsig_ctx
+        )
+        self.assertIsNotNone(m1.tsig_ctx)
+
     def test_going_backwards_fails(self):
         r = dns.renderer.Renderer(flags=dns.flags.QR, max_size=512)
         qname = dns.name.from_text("foo.example")

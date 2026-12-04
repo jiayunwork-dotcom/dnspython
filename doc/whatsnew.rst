@@ -6,6 +6,16 @@ What's New in dnspython
 2.8.0
 -----
 
+* Multi-message HMAC-TSIG signing (``Message.to_wire(multi=True,
+  tsig_ctx=...)``, ``Renderer.add_multi_tsig()`` and
+  ``dns.tsig.sign(..., multi=True)``) now digests a copy of the supplied
+  chain context.  A failed or retried signing attempt (for example a
+  ``dns.exception.TooBig`` from a frame that does not fit) no longer
+  advances the caller's context, so the same context can be reused to
+  sign a smaller replacement frame or to fork independent chains.
+  ``Message.to_wire()`` also leaves the message's ``mac``, ``tsig_ctx``
+  and ``wire`` unchanged when rendering fails.
+
 * dns/btreezone.py provides another zone versioned implementation built on top of a
   B-tree.  It maintains DNSSEC sort order, labels nodes as delegation points or glue,
   and can find the "bounds" of a name (useful for DNSSEC responses).

@@ -5,9 +5,15 @@ import time
 import unittest
 from unittest.mock import Mock
 
+import dns.exception
 import dns.message
 import dns.rcode
+import dns.renderer
+import dns.rdataclass
+import dns.rdatatype
+import dns.rdataset
 import dns.rdtypes.ANY.TKEY
+import dns.rrset
 import dns.tsig
 import dns.tsigkeyring
 
@@ -402,3 +408,334 @@ example. 300 IN SOA . . 1 2 3 4 5
         q4 = dns.message.from_wire(wire, keyring=keyring)
         q4.use_tsig(dns.tsig.Key(keyname, "abcd"))
         self.assertNotEqual(q4.to_wire(), wire)
+
+
+class TSIGMultiChainRetryTestCase(unittest.TestCase):
+    """HMAC-TSIG multi-message chain retry and fork semantics.
+
+    This uses the module-level ``keyring``/``keyname`` HMAC fixture, the
+    same key used by :meth:`TSIGTestCase._test_multi`.
+
+    The supported retry pattern is to keep the chain context returned by
+    the previous successful signing and pass that *same* context to the
+    replacement frame::
+
+        ctx = None  # ctx=None starts the chain on the first frame
+        for frame in frames:
+            while True:
+                m = build_message(frame)  # shrink the frame if it is too big
+                try:
+                    wire = m.to_wire(multi=True, tsig_ctx=ctx)
+                except dns.exception.TooBig:
+                    frame = shrink(frame)  # drop records / lower max_size
+                    continue
+                ctx = m.tsig_ctx          # context for the next frame
+                send(wire)
+                break
+
+    Signing digests a copy of the supplied context, so a failed attempt
+    (or a successful attempt whose returned context is not used) never
+    advances the context the caller keeps.  The same context can
+    therefore be retried or used to fork independent chains.
+    """
+
+    algorithm = dns.tsig.HMAC_SHA256
+
+    def setUp(self):
+        self.key = dns.tsig.Key(keyname, keyring[keyname], self.algorithm)
+
+    def _txt_rrset(self, owner="big.example", sizes=(255, 150)):
+        # TXT character-strings are limited to 255 bytes each; the chosen
+        # sizes render a message whose body fits in 512 bytes but whose
+        # TSIG RR does not.
+        text = " ".join('"' + ("x" * size) + '"' for size in sizes)
+        rdataset = dns.rdataset.from_text("in", "txt", 30, text)
+        return dns.rrset.from_rdata(
+            dns.name.from_text(owner), 300, list(rdataset)[0]
+        )
+
+    def _verify_chain(self, wires):
+        """Verify all frames of a chain using a fresh receiver context."""
+        ctx = None
+        for wire in wires:
+            message = dns.message.from_wire(
+                wire, keyring=keyring, multi=True, tsig_ctx=ctx
+            )
+            ctx = message.tsig_ctx
+        return ctx
+
+    def _renderer_frame(self, ctx, qname, qid, max_size=65535, extra=None):
+        r = dns.renderer.Renderer(id=qid, flags=0, max_size=max_size)
+        r.add_question(dns.name.from_text(qname), dns.rdatatype.A)
+        if extra is not None:
+            r.add_rrset(dns.renderer.ADDITIONAL, extra)
+        r.write_header()
+        new_ctx = r.add_multi_tsig(
+            ctx,
+            keyname,
+            self.key,
+            300,
+            r.id,
+            0,
+            b"",
+            b"",
+            self.algorithm,
+        )
+        return r, r.get_wire(), new_ctx
+
+    def _message_frame(self, qname, qid, ctx, extra=None, max_size=65535):
+        m = dns.message.make_query(qname, dns.rdatatype.A)
+        m.id = qid
+        m.use_tsig(keyring, keyname, algorithm=self.algorithm)
+        if extra is not None:
+            m.additional = [extra]
+        wire = m.to_wire(max_size=max_size, multi=True, tsig_ctx=ctx)
+        return m, wire
+
+    def test_renderer_toobig_rolls_back_and_context_is_reusable(self):
+        # Common prefix: the first frame starts the chain with ctx=None.
+        _r0, w0, ctx = self._renderer_frame(None, "example", 1)
+        self._verify_chain([w0])
+
+        # A frame with records that fit inside 512 bytes, leaving too
+        # little room for the TSIG RR.
+        big_rrset = self._txt_rrset(sizes=(255, 150))
+        r = dns.renderer.Renderer(id=2, flags=0, max_size=512)
+        r.add_question(dns.name.from_text("example"), dns.rdatatype.A)
+        r.add_rrset(dns.renderer.ADDITIONAL, big_rrset)
+        r.write_header()
+        pre_sign_wire = r.get_wire()
+        self.assertLessEqual(len(pre_sign_wire), 512)
+
+        with self.assertRaises(dns.exception.TooBig):
+            r.add_multi_tsig(
+                ctx, keyname, self.key, 300, r.id, 0, b"", b"", self.algorithm
+            )
+
+        # The output buffer is rolled back to the pre-signature bytes.
+        self.assertEqual(r.get_wire(), pre_sign_wire)
+
+        # The passed context is unchanged and still chains from frame 0;
+        # signing the shrunk replacement frame with it succeeds and the
+        # receiver verifies the complete chain.
+        _r2, w1, retry_ctx = self._renderer_frame(
+            ctx, "example", 2, max_size=512
+        )
+        self.assertLessEqual(len(w1), 512)
+        self.assertIsNot(retry_ctx, ctx)
+        self._verify_chain([w0, w1])
+
+    def test_message_to_wire_toobig_preserves_state_and_context(self):
+        m = dns.message.make_query("chain.example", dns.rdatatype.A)
+        m.id = 30
+        m.use_tsig(keyring, keyname, algorithm=self.algorithm)
+        w_before = m.to_wire(multi=True)
+        mac_before = m.mac
+        ctx_before = m.tsig_ctx
+        wire_before = m.wire
+        self.assertIsNotNone(ctx_before)
+        self.assertEqual(wire_before, w_before)
+
+        # The next frame is too large for a 512-byte message.
+        m.additional = [self._txt_rrset(owner="huge.example", sizes=(255, 255))]
+        with self.assertRaises(dns.exception.TooBig):
+            m.to_wire(max_size=512, multi=True, tsig_ctx=m.tsig_ctx)
+
+        # All observable Message state is left at its pre-call values.
+        self.assertEqual(m.mac, mac_before)
+        self.assertIs(m.tsig_ctx, ctx_before)
+        self.assertEqual(m.wire, wire_before)
+
+        # Shrink the frame (drop the oversized record) and retry the same
+        # Message with the same signing context.
+        m.additional = []
+        w_after = m.to_wire(multi=True, tsig_ctx=ctx_before)
+        self._verify_chain([w_before, w_after])
+        self.assertIsNot(m.tsig_ctx, ctx_before)
+
+    def test_same_context_forks_into_two_verifiable_chains(self):
+        # Common prefix frame produced through Message.to_wire().
+        m0, w0 = self._message_frame("prefix.example", 40, None)
+        base_ctx = m0.tsig_ctx
+        self.assertIsNotNone(base_ctx)
+
+        # Sign two different next frames from the SAME context.  With a
+        # mutating digest context the second call would build on the
+        # state left by the first and its chain would not verify.
+        _ma1, wa1 = self._message_frame("a.example", 41, base_ctx)
+        ctx_a1 = _ma1.tsig_ctx
+        _mb1, wb1 = self._message_frame("b.example", 42, base_ctx)
+        ctx_b1 = _mb1.tsig_ctx
+
+        # Continue each branch with its own returned context.
+        _ma2, wa2 = self._message_frame("a-next.example", 43, ctx_a1)
+        _mb2, wb2 = self._message_frame("b-next.example", 44, ctx_b1)
+
+        self._verify_chain([w0, wa1, wa2])
+        self._verify_chain([w0, wb1, wb2])
+
+    def test_failed_attempt_does_not_affect_other_branch(self):
+        m0, w0 = self._message_frame("prefix.example", 50, None)
+        base_ctx = m0.tsig_ctx
+
+        # A failed (too-big) attempt using the shared context; the record
+        # fits in 512 bytes but the TSIG RR does not.
+        big_rrset = self._txt_rrset(sizes=(255, 150))
+        rbad = dns.renderer.Renderer(id=51, flags=0, max_size=512)
+        rbad.add_question(dns.name.from_text("shared.example"), dns.rdatatype.A)
+        rbad.add_rrset(dns.renderer.ADDITIONAL, big_rrset)
+        rbad.write_header()
+        with self.assertRaises(dns.exception.TooBig):
+            rbad.add_multi_tsig(
+                base_ctx,
+                keyname,
+                self.key,
+                300,
+                rbad.id,
+                0,
+                b"",
+                b"",
+                self.algorithm,
+            )
+
+        # ...and a successful branch-A signing also reuses the context.
+        ma1, wa1 = self._message_frame("a.example", 52, base_ctx)
+        ma2, wa2 = self._message_frame("a-next.example", 53, ma1.tsig_ctx)
+
+        # Branch B is signed from the untouched shared context, after both
+        # the failure and branch A's success.
+        mb1, wb1 = self._message_frame("b.example", 54, base_ctx)
+        mb2, wb2 = self._message_frame("b-next.example", 55, mb1.tsig_ctx)
+
+        self._verify_chain([w0, wa1, wa2])
+        self._verify_chain([w0, wb1, wb2])
+
+    def test_sign_does_not_advance_supplied_context(self):
+        _r0, _w0, ctx = self._renderer_frame(None, "example", 60)
+
+        r = dns.renderer.Renderer(id=61, flags=0, max_size=65535)
+        r.add_question(dns.name.from_text("example"), dns.rdatatype.A)
+        r.write_header()
+        wire = r.get_wire()
+        template = dns.message.Message._make_tsig(
+            keyname,
+            self.algorithm,
+            0,
+            300,
+            b"\x00" * dns.tsig.mac_sizes[self.algorithm],
+            r.id,
+            0,
+            b"",
+        )[0]
+        fixed_time = 1700000000
+
+        tsig1, next1 = dns.tsig.sign(
+            wire, self.key, template, fixed_time, b"", ctx, True
+        )
+        tsig2, next2 = dns.tsig.sign(
+            wire, self.key, template, fixed_time, b"", ctx, True
+        )
+
+        # The supplied context was copied and not advanced, so repeating
+        # the identical attempt yields the identical MAC.
+        self.assertEqual(tsig1.mac, tsig2.mac)
+        self.assertIsNot(next1, next2)
+
+        # The two returned continuation contexts are equivalent and can
+        # each sign the same following frame.
+        r2 = dns.renderer.Renderer(id=62, flags=0, max_size=65535)
+        r2.add_question(dns.name.from_text("example"), dns.rdatatype.A)
+        r2.write_header()
+        wire2 = r2.get_wire()
+        template2 = dns.message.Message._make_tsig(
+            keyname,
+            self.algorithm,
+            0,
+            300,
+            b"\x00" * dns.tsig.mac_sizes[self.algorithm],
+            r2.id,
+            0,
+            b"",
+        )[0]
+        tsig3, _ = dns.tsig.sign(
+            wire2, self.key, template2, fixed_time + 1, b"", next1, True
+        )
+        tsig4, _ = dns.tsig.sign(
+            wire2, self.key, template2, fixed_time + 1, b"", next2, True
+        )
+        self.assertEqual(tsig3.mac, tsig4.mac)
+
+    def test_contexts_from_three_entry_points_are_interchangeable(self):
+        # Frame 0: dns.tsig.sign(ctx=None) directly, rendered with the
+        # same TSIG writer used by Renderer.add_multi_tsig().
+        r0 = dns.renderer.Renderer(id=70, flags=0, max_size=65535)
+        r0.add_question(dns.name.from_text("ep0.example"), dns.rdatatype.A)
+        r0.write_header()
+        template0 = dns.message.Message._make_tsig(
+            keyname,
+            self.algorithm,
+            0,
+            300,
+            b"\x00" * dns.tsig.mac_sizes[self.algorithm],
+            r0.id,
+            0,
+            b"",
+        )[0]
+        tsig0, ctx0 = dns.tsig.sign(
+            r0.get_wire(), self.key, template0, int(time.time()), b"", None, True
+        )
+        r0._write_tsig(tsig0, keyname)
+        w0 = r0.get_wire()
+
+        # Frame 1: Renderer.add_multi_tsig() continues from the
+        # dns.tsig.sign() context and returns the next one.
+        r1, w1, ctx1 = self._renderer_frame(ctx0, "ep1.example", 71)
+
+        # Frame 2: Message.to_wire() continues from the renderer context
+        # and exposes the next context as Message.tsig_ctx.
+        m2, w2 = self._message_frame("ep2.example", 72, ctx1)
+        ctx2 = m2.tsig_ctx
+
+        # Frame 3: dns.tsig.sign() continues from the Message context.
+        r3 = dns.renderer.Renderer(id=73, flags=0, max_size=65535)
+        r3.add_question(dns.name.from_text("ep3.example"), dns.rdatatype.A)
+        r3.write_header()
+        template3 = dns.message.Message._make_tsig(
+            keyname,
+            self.algorithm,
+            0,
+            300,
+            b"\x00" * dns.tsig.mac_sizes[self.algorithm],
+            r3.id,
+            0,
+            b"",
+        )[0]
+        tsig3, _ctx3 = dns.tsig.sign(
+            r3.get_wire(),
+            self.key,
+            template3,
+            int(time.time()),
+            b"",
+            ctx2,
+            True,
+        )
+        r3._write_tsig(tsig3, keyname)
+        w3 = r3.get_wire()
+
+        self._verify_chain([w0, w1, w2, w3])
+
+    def test_long_chain_with_large_frames_verifies(self):
+        # A linear chain of several large frames: the context kept by the
+        # caller is always the small per-chain continuation context, not a
+        # buffer of all previous wire data.
+        wires = []
+        ctx = None
+        for i in range(8):
+            rrset = self._txt_rrset(
+                owner=f"big{i}.example", sizes=(255, 200 if i % 2 else 120)
+            )
+            _r, wire, ctx = self._renderer_frame(
+                ctx, f"frame{i}.example", 80 + i, extra=rrset
+            )
+            wires.append(wire)
+        self._verify_chain(wires)

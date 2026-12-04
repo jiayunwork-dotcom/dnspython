@@ -112,6 +112,21 @@ class GSSTSig:
     def update(self, data):
         self.data += data
 
+    def copy(self):
+        """Return an independent copy of this GSS-TSIG context.
+
+        The accumulated digest data is copied; ``update()`` rebinds
+        ``self.data`` rather than mutating the bytes in place, so the
+        copy can be advanced without affecting the original context.
+        The underlying GSS-API context is shared, as signing and
+        verifying do not advance its cryptographic state.
+        """
+        cloned = GSSTSig.__new__(GSSTSig)
+        cloned.gssapi_context = self.gssapi_context
+        cloned.data = self.data
+        cloned.name = self.name
+        return cloned
+
     def sign(self):
         # defer to the GSSAPI function to sign
         return self.gssapi_context.get_signature(self.data)
@@ -195,6 +210,20 @@ class HMACTSig:
     def update(self, data):
         return self.hmac_context.update(data)
 
+    def copy(self):
+        """Return an independent copy of this HMAC context.
+
+        Advancing (updating) or digesting the copy does not affect this
+        context.  This allows a chain context to be retried or forked
+        without a failed or discarded signing attempt polluting the
+        chain.
+        """
+        cloned = HMACTSig.__new__(HMACTSig)
+        cloned.hmac_context = self.hmac_context.copy()
+        cloned.size = self.size
+        cloned.name = self.name
+        return cloned
+
     def sign(self):
         # defer to the HMAC digest() function for that digestmod
         digest = self.hmac_context.digest()
@@ -222,6 +251,15 @@ def _digest(wire, key, rdata, time=None, request_mac=None, ctx=None, multi=None)
         if request_mac:
             ctx.update(struct.pack("!H", len(request_mac)))
             ctx.update(request_mac)
+    else:
+        # Continue the chain from a copy.  The caller's context must not
+        # be advanced by this attempt: if signing or rendering later
+        # fails (e.g. the message is too big), the same context has to
+        # remain usable for a retry, and the same context may be used to
+        # sign independent branches of the chain.  The context returned
+        # by sign()/validate() is a fresh chain context seeded with the
+        # MAC of the message just processed, so chain state stays O(1).
+        ctx = ctx.copy()
     assert ctx is not None  # for type checkers
     ctx.update(struct.pack("!H", rdata.original_id))
     ctx.update(wire[2:])
@@ -263,6 +301,15 @@ def sign(wire, key, rdata, time=None, request_mac=None, ctx=None, multi=False):
     """Return a (tsig_rdata, mac, ctx) tuple containing the HMAC TSIG rdata
     for the input parameters, the HMAC MAC calculated by applying the
     TSIG signature algorithm, and the TSIG digest context.
+
+    For the first message of a multi-message sequence pass ``ctx=None``
+    and ``multi=True``; the returned context is the chain context to pass
+    to the next call.  When continuing a chain the supplied context is
+    digested on a copy, so it is not advanced by this call.  This means
+    the same context can be reused to retry a failed frame or to sign
+    independent branches of a chain; the returned context is the
+    continuation for the frame just signed.
+
     @rtype: (string, dns.tsig.HMACTSig or dns.tsig.GSSTSig object)
     @raises ValueError: I{other_data} is too long
     @raises NotImplementedError: I{algorithm} is not supported

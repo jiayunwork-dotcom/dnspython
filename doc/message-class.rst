@@ -98,8 +98,18 @@ DNS opcodes that do not have a more specific class.
 
    .. attribute:: tsig_ctx
 
-      An ``hmac.HMAC``, the TSIG signature context associated with this
-      message.  The default is ``None``.
+      A ``dns.tsig.HMACTSig`` or ``dns.tsig.GSSTSig`` context, the
+      TSIG chain context associated with this message.  The default is
+      ``None``.
+
+      When signing a multi-message sequence with
+      :meth:`Message.to_wire(multi=True, tsig_ctx=...)`, pass ``None``
+      for the first frame and then pass the previous frame's
+      ``tsig_ctx``.  The context supplied to ``to_wire()`` is not
+      modified, so if a frame fails with :class:`dns.exception.TooBig`
+      the message can be shrunk and ``to_wire()`` called again with the
+      same context; the same context may also be used to fork two
+      independent chains.
 
    .. attribute:: had_tsig
 

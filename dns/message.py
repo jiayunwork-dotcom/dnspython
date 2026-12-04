@@ -586,7 +586,15 @@ class Message:
         part of a multiple message sequence.
 
         *tsig_ctx*, a ``dns.tsig.HMACTSig`` or ``dns.tsig.GSSTSig`` object, the
-        ongoing TSIG context, used when signing zone transfers.
+        ongoing TSIG context, used when signing zone transfers.  Pass
+        ``None`` for the first frame of a multi-message chain; the context
+        returned in ``self.tsig_ctx`` after a successful call is passed as
+        *tsig_ctx* to the next frame.  The context passed in is not
+        modified by the call, so a failed attempt (for example
+        ``dns.exception.TooBig``) leaves it usable: shrink the message and
+        call ``to_wire()`` again with the same context.  On failure the
+        message's ``mac``, ``tsig_ctx`` and ``wire`` attributes are also
+        left at their previous values.
 
         *prepend_length*, a ``bool``, should be set to ``True`` if the caller
         wants the message length prepended to the message itself.  This is
@@ -637,9 +645,19 @@ class Message:
         if self.opt is not None:
             r.add_opt(self.opt, self.pad, opt_reserve, tsig_reserve)
         r.write_header()
+        signed_tsig: Any = None
+        signed_tsig_ctx: Any = tsig_ctx
         if self.tsig is not None:
+            # Render the TSIG from a local RRset until the complete wire
+            # message has been built.  dns.tsig.sign() digests a copy of
+            # tsig_ctx, so the caller's context is not advanced by this
+            # attempt.  Defer updating self.tsig/self.tsig_ctx/self.wire
+            # until rendering succeeded, so that a TooBig (or any other)
+            # failure leaves the message's mac, tsig_ctx and wire at
+            # their pre-call values and the passed context reusable.
+            tsig_rrset = self.tsig
             if self.want_tsig_sign:
-                (new_tsig, ctx) = dns.tsig.sign(
+                (signed_tsig, signed_tsig_ctx) = dns.tsig.sign(
                     r.get_wire(),
                     self.keyring,
                     self.tsig[0],
@@ -648,13 +666,17 @@ class Message:
                     tsig_ctx,
                     multi,
                 )
-                self.tsig.clear()
-                self.tsig.add(new_tsig)
-                if multi:
-                    self.tsig_ctx = ctx
-            r.add_rrset(dns.renderer.ADDITIONAL, self.tsig)
+                tsig_rrset = dns.rrset.from_rdata(
+                    self.tsig.name, self.tsig.ttl, signed_tsig
+                )
+            r.add_rrset(dns.renderer.ADDITIONAL, tsig_rrset)
             r.write_header()
         wire = r.get_wire()
+        if self.tsig is not None and self.want_tsig_sign:
+            self.tsig.clear()
+            self.tsig.add(signed_tsig)
+            if multi:
+                self.tsig_ctx = signed_tsig_ctx
         self.wire = wire
         if prepend_length:
             wire = len(wire).to_bytes(2, "big") + wire

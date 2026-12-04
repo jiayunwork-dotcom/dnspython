@@ -279,7 +279,44 @@ class Renderer:
 
         For the first message in the sequence, give ctx=None. For each
         subsequent message, give the ctx that was returned from the
-        add_multi_tsig() call for the previous message."""
+        add_multi_tsig() call for the previous message.  The returned
+        context is also available as ``Message.tsig_ctx`` when signing
+        with ``Message.to_wire(multi=True, tsig_ctx=...)``; the contexts
+        produced by the three signing entry points
+        (``Message.to_wire``, ``Renderer.add_multi_tsig`` and
+        ``dns.tsig.sign``) are interchangeable.
+
+        Signing never advances the context passed in: the digest is
+        computed on a copy.  Consequently the same context can be used
+        more than once, for example to retry a frame that failed to
+        fit (``dns.exception.TooBig``) after the message was shrunk, or
+        to sign two different next frames as independent branches of a
+        chain.  A failed or discarded attempt does not affect the
+        context, and each successful call returns the context to use for
+        the following frame of that branch.
+
+        Retry example::
+
+            ctx = None
+            for frame in frames:
+                while True:
+                    r = dns.renderer.Renderer(id=frame.id, max_size=512)
+                    ... add the (possibly shrunk) records ...
+                    r.write_header()
+                    try:
+                        ctx = r.add_multi_tsig(
+                            ctx, keyname, key, 300, r.id, 0, b"", b""
+                        )
+                    except dns.exception.TooBig:
+                        # r.get_wire() is still the pre-signature bytes;
+                        # ctx is unchanged and can be reused.  Rebuild a
+                        # smaller message and loop again with the same ctx.
+                        frame = shrink(frame)
+                        continue
+                    wire = r.get_wire()
+                    break
+                send(wire)
+        """
 
         s = self.output.getvalue()
 
